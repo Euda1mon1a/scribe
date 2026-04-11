@@ -98,14 +98,20 @@ async def _query_rag(query: str) -> str:
 
 MINUTES_PROMPT = """You are an expert meeting-minutes writer. Given the transcript below, produce structured meeting minutes in Markdown.
 
-{rag_context}Include:
-- **Date / Location** (infer from context if possible)
+{metadata_context}{rag_context}Include:
+- **Date / Location** (use the recording date provided if available, otherwise infer from context)
+- **Meeting Type** (classify as one of: CCC, PEC, Faculty Meeting, Didactics, Board Review, M&M, Journal Club, Grand Rounds, Huddle, Admin, Other)
 - **Attendees** (names and roles mentioned)
 - **Summary** (2-3 sentence overview)
 - **Agenda Items** (each topic discussed, with key points)
 - **Decisions Made** (any votes, approvals, or conclusions)
 - **Action Items** (task, owner, deadline if mentioned)
 - **Next Steps / Follow-ups**
+
+IMPORTANT: On the very first line of your response, output ONLY the meeting type tag in this exact format:
+MEETING_TYPE: <type>
+
+Then output the full minutes below it.
 
 Be concise. Attribute statements to speakers where the transcript makes it clear. Use the reference information above to correct name spellings and identify roles. Do not fabricate information not present in the transcript.
 
@@ -117,9 +123,19 @@ TRANSCRIPT:
 MEETING MINUTES:"""
 
 
-async def generate_minutes(transcript: str) -> str:
+def _parse_meeting_type(content: str) -> tuple[str | None, str]:
+    """Extract MEETING_TYPE tag from LLM output. Returns (meeting_type, cleaned_content)."""
+    lines = content.strip().split("\n", 1)
+    if lines and lines[0].startswith("MEETING_TYPE:"):
+        meeting_type = lines[0].split(":", 1)[1].strip()
+        remainder = lines[1].strip() if len(lines) > 1 else ""
+        return meeting_type, remainder
+    return None, content
+
+
+async def generate_minutes(transcript: str, metadata: dict[str, str | None] | None = None) -> tuple[str, str | None]:
     if not _ensure_tunnel():
-        return "*(Minutes generation unavailable — cannot reach LLM)*\n\nRaw transcript attached above."
+        return "*(Minutes generation unavailable — cannot reach LLM)*\n\nRaw transcript attached above.", None
 
     # Query RAG for context (names, roles, etc.)
     rag_text = await _query_rag("faculty residents roster names roles")
@@ -128,7 +144,22 @@ async def generate_minutes(transcript: str) -> str:
         rag_context = f"**Reference information (use to correct name spellings and identify roles):**\n{rag_text}\n\n"
         logger.info("RAG context injected (%d chars)", len(rag_text))
 
-    prompt = MINUTES_PROMPT.format(transcript=transcript, rag_context=rag_context)
+    # Build metadata context string
+    metadata_context = ""
+    if metadata:
+        parts = []
+        if metadata.get("recording_date"):
+            parts.append(f"Recording date: {metadata['recording_date']}")
+        if metadata.get("title"):
+            parts.append(f"File title: {metadata['title']}")
+        if parts:
+            metadata_context = f"**Recording metadata:** {'; '.join(parts)}\n\n"
+
+    prompt = MINUTES_PROMPT.format(
+        transcript=transcript,
+        rag_context=rag_context,
+        metadata_context=metadata_context,
+    )
 
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         try:
@@ -147,10 +178,11 @@ async def generate_minutes(transcript: str) -> str:
             # Strip <think> reasoning tags if present (Qwen/DeepSeek)
             content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL)
             content = re.sub(r"^Thinking Process:.*?(?=^#|\Z)", "", content, flags=re.DOTALL | re.MULTILINE)
-            return content.strip()
+            meeting_type, cleaned = _parse_meeting_type(content.strip())
+            return cleaned, meeting_type
         except httpx.ConnectError:
             logger.warning("Could not reach LLM at %s", QWEN_URL)
-            return "*(Minutes generation unavailable — LLM not reachable)*\n\nRaw transcript attached above."
+            return "*(Minutes generation unavailable — LLM not reachable)*\n\nRaw transcript attached above.", None
         except Exception:
             logger.exception("Minutes generation failed")
-            return "*(Minutes generation failed — see backend logs)*"
+            return "*(Minutes generation failed — see backend logs)*", None

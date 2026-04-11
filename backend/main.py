@@ -11,9 +11,10 @@ from pydantic import BaseModel as BaseSchema
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 
+from backend.audio import extract_metadata
 from backend.devonthink import save_to_devonthink
 from backend.minutes import generate_minutes
-from backend.models import BatchItem, BatchResult, HealthResponse, MinutesResult, OutputFormat, TranscribeResult
+from backend.models import AudioMetadata, BatchItem, BatchResult, HealthResponse, MinutesResult, OutputFormat, TranscribeResult
 from backend.transcriber import engine
 
 OUTPUT_DIR = Path.home() / "Documents" / "scribe-output"
@@ -39,12 +40,23 @@ app.add_middleware(
 )
 
 
-def _persist_output(source_name: str, transcript: str, minutes: str = "", duration: float = 0) -> Path:
+def _persist_output(
+    source_name: str,
+    transcript: str,
+    minutes: str = "",
+    duration: float = 0,
+    metadata: AudioMetadata | None = None,
+    meeting_type: str | None = None,
+) -> Path:
     """Save output to ~/Documents/scribe-output/ for LLM access."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     stem = Path(source_name).stem
     out_path = OUTPUT_DIR / f"{stem}-minutes.md"
     content = f"# Scribe Output: {source_name}\n\n"
+    if metadata and metadata.recording_date:
+        content += f"**Recorded:** {metadata.recording_date}\n\n"
+    if meeting_type:
+        content += f"**Meeting Type:** {meeting_type}\n\n"
     content += f"**Duration:** {int(duration // 60)}m {int(duration % 60)}s\n\n"
     if minutes:
         content += f"## Minutes\n\n{minutes}\n\n---\n\n"
@@ -82,8 +94,11 @@ async def transcribe(
 ):
     tmp_path = _save_upload(file)
     try:
+        meta_raw = extract_metadata(tmp_path)
+        meta = AudioMetadata(**meta_raw)
         result = engine.transcribe(tmp_path, fmt=format)
-        _persist_output(file.filename or "untitled", result.text, duration=result.duration_seconds)
+        result.metadata = meta
+        _persist_output(file.filename or "untitled", result.text, duration=result.duration_seconds, metadata=meta)
         return result
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -98,20 +113,31 @@ async def transcribe_path(
     file_path = Path(path)
     if not file_path.exists():
         return PlainTextResponse(f"File not found: {path}", status_code=404)
-    return engine.transcribe(file_path, fmt=format)
+    meta_raw = extract_metadata(file_path)
+    meta = AudioMetadata(**meta_raw)
+    result = engine.transcribe(file_path, fmt=format)
+    result.metadata = meta
+    return result
 
 
 @app.post("/minutes", response_model=MinutesResult)
 async def minutes(file: UploadFile = File(...)):
     tmp_path = _save_upload(file)
     try:
+        meta_raw = extract_metadata(tmp_path)
+        meta = AudioMetadata(**meta_raw)
         result = engine.transcribe(tmp_path, fmt=OutputFormat.txt)
-        mins = await generate_minutes(result.text)
-        _persist_output(file.filename or "untitled", result.text, mins, result.duration_seconds)
+        mins, meeting_type = await generate_minutes(result.text, metadata=meta_raw)
+        _persist_output(
+            file.filename or "untitled", result.text, mins,
+            result.duration_seconds, metadata=meta, meeting_type=meeting_type,
+        )
         return MinutesResult(
             transcript=result.text,
             minutes=mins,
             duration_seconds=result.duration_seconds,
+            metadata=meta,
+            meeting_type=meeting_type,
         )
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -125,12 +151,15 @@ async def batch_minutes(files: list[UploadFile] = File(...)):
         tmp_path = _save_upload(upload)
         fname = upload.filename or "untitled"
         try:
+            meta_raw = extract_metadata(tmp_path)
+            meta = AudioMetadata(**meta_raw)
             result = engine.transcribe(tmp_path, fmt=OutputFormat.txt)
-            mins = await generate_minutes(result.text)
-            _persist_output(fname, result.text, mins, result.duration_seconds)
+            mins, meeting_type = await generate_minutes(result.text, metadata=meta_raw)
+            _persist_output(fname, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type)
             items.append(BatchItem(
                 filename=fname, transcript=result.text, minutes=mins,
                 duration_seconds=result.duration_seconds, status="ok",
+                metadata=meta, meeting_type=meeting_type,
             ))
         except Exception as e:
             logger.exception("Batch item failed: %s", fname)
@@ -158,12 +187,15 @@ async def batch_minutes_paths(paths: list[str]):
             ))
             continue
         try:
+            meta_raw = extract_metadata(file_path)
+            meta = AudioMetadata(**meta_raw)
             result = engine.transcribe(file_path, fmt=OutputFormat.txt)
-            mins = await generate_minutes(result.text)
-            _persist_output(file_path.name, result.text, mins, result.duration_seconds)
+            mins, meeting_type = await generate_minutes(result.text, metadata=meta_raw)
+            _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type)
             items.append(BatchItem(
                 filename=file_path.name, transcript=result.text, minutes=mins,
                 duration_seconds=result.duration_seconds, status="ok",
+                metadata=meta, meeting_type=meeting_type,
             ))
         except Exception as e:
             logger.exception("Batch item failed: %s", file_path.name)
@@ -217,13 +249,17 @@ async def minutes_path(
     file_path = Path(path)
     if not file_path.exists():
         return PlainTextResponse(f"File not found: {path}", status_code=404)
+    meta_raw = extract_metadata(file_path)
+    meta = AudioMetadata(**meta_raw)
     result = engine.transcribe(file_path, fmt=OutputFormat.txt)
-    mins = await generate_minutes(result.text)
-    _persist_output(file_path.name, result.text, mins, result.duration_seconds)
+    mins, meeting_type = await generate_minutes(result.text, metadata=meta_raw)
+    _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type)
     return MinutesResult(
         transcript=result.text,
         minutes=mins,
         duration_seconds=result.duration_seconds,
+        metadata=meta,
+        meeting_type=meeting_type,
     )
 
 
@@ -302,18 +338,35 @@ async def mcp_handler(request: dict):
             file_path = Path(args["path"])
             if not file_path.exists():
                 return _mcp_error(req_id, f"File not found: {args['path']}")
+            meta_raw = extract_metadata(file_path)
             fmt = OutputFormat(args.get("format", "txt"))
             result = engine.transcribe(file_path, fmt=fmt)
-            return _mcp_result(req_id, result.formatted_output)
+            header = ""
+            if meta_raw.get("recording_date"):
+                header += f"**Recorded:** {meta_raw['recording_date']}\n"
+            if meta_raw.get("title"):
+                header += f"**Title:** {meta_raw['title']}\n"
+            if header:
+                header += "\n"
+            return _mcp_result(req_id, f"{header}{result.formatted_output}")
 
         if tool_name == "generate_minutes":
             file_path = Path(args["path"])
             if not file_path.exists():
                 return _mcp_error(req_id, f"File not found: {args['path']}")
+            meta_raw = extract_metadata(file_path)
+            meta = AudioMetadata(**meta_raw)
             result = engine.transcribe(file_path, fmt=OutputFormat.txt)
-            mins = await generate_minutes(result.text)
-            _persist_output(file_path.name, result.text, mins, result.duration_seconds)
-            return _mcp_result(req_id, f"# Transcript\n\n{result.text}\n\n---\n\n# Minutes\n\n{mins}")
+            mins, meeting_type = await generate_minutes(result.text, metadata=meta_raw)
+            _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type)
+            header = ""
+            if meta.recording_date:
+                header += f"**Recorded:** {meta.recording_date}\n"
+            if meeting_type:
+                header += f"**Meeting Type:** {meeting_type}\n"
+            if header:
+                header += "\n"
+            return _mcp_result(req_id, f"{header}# Transcript\n\n{result.text}\n\n---\n\n# Minutes\n\n{mins}")
 
         if tool_name == "batch_minutes":
             paths = args.get("paths", [])
@@ -324,10 +377,17 @@ async def mcp_handler(request: dict):
                     results.append(f"## {fp.name}\n\nError: File not found")
                     continue
                 try:
+                    meta_raw = extract_metadata(fp)
+                    meta = AudioMetadata(**meta_raw)
                     result = engine.transcribe(fp, fmt=OutputFormat.txt)
-                    mins = await generate_minutes(result.text)
-                    _persist_output(fp.name, result.text, mins, result.duration_seconds)
-                    results.append(f"## {fp.name}\n\n{mins}")
+                    mins, meeting_type = await generate_minutes(result.text, metadata=meta_raw)
+                    _persist_output(fp.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type)
+                    header = f"## {fp.name}"
+                    if meta.recording_date:
+                        header += f" — {meta.recording_date}"
+                    if meeting_type:
+                        header += f" [{meeting_type}]"
+                    results.append(f"{header}\n\n{mins}")
                 except Exception as e:
                     results.append(f"## {fp.name}\n\nError: {e}")
             return _mcp_result(req_id, "\n\n---\n\n".join(results))
