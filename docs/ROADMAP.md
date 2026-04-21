@@ -6,10 +6,14 @@ Personal tool: Python backend + SwiftUI app + MCP server. Developer setup only.
 ---
 
 ## Phase 1: Polish for Personal Use (Now)
-- [ ] LaunchAgent for backend auto-start
+- [x] LaunchAgent for backend auto-start (see README → Running as a Background Service)
 - [ ] App auto-reconnect if backend restarts
-- [ ] Push to Gitea for backup
-- [ ] AAPM integration: transcribe APE meetings directly from scheduler
+- [x] Push to Gitea for backup
+- [x] AAPM integration: faculty + resident roster pulled via `SCRIBE_ROSTER_DB_URL`; rotation codes injected into minutes prompt for accurate transcription
+- [x] Inbox watch folder — drop audio files into `~/Documents/Scribe-Inbox/` for drop-and-forget processing
+- [x] Auto-push action items to Apple Reminders (`SCRIBE_REMINDERS_LIST`)
+- [x] Voice Memos drag-and-drop (file-promise handling) + filename-from-LLM-title (`YYYY-MM-DD — {title}.md`)
+- [ ] App auto-connect to the configured `scribeBackendURL` if backend is on a remote host
 
 ## Phase 2: Distributable macOS App (Future)
 Target: Any M1+ Mac user can install from a .dmg without touching a terminal.
@@ -54,8 +58,25 @@ Target: Any M1+ Mac user can install from a .dmg without touching a terminal.
 
 **Alternative:** Parakeet TDT → Core ML conversion. Theoretically possible but uncharted — nobody has published a Core ML conversion of Parakeet. Would need to trace the model through coremltools. High effort, uncertain outcome.
 
+## ASR Engine Evaluation (2026-03-26)
+
+Evaluated Cohere Transcribe (2B, Apache 2.0, conformer-based) as potential Parakeet replacement.
+
+**Result: Parakeet TDT stays as default.** Cohere Transcribe hallucinated multilingual output on short clinical dictation (22s). Strong on long-form English benchmarks (5.42% WER, #1 on HF Open ASR Leaderboard) but not suitable for clinical audio without further testing on longer recordings.
+
+Key findings:
+- Cohere Transcribe: no timestamps, no diarization, no MLX support (torch/MPS only)
+- Parakeet TDT: 25x faster on Apple Silicon (MLX native), reliable on short clips
+- MedGemma post-processing corrects medical term ASR errors (e.g., "oscillation" → "auscultation") — added as optional pipeline step
+
+Benchmark script: `scripts/benchmark_asr.py`
+
+**Revisit when:** Cohere ships MLX weights, or if long-form meeting transcription accuracy becomes a bottleneck.
+
 ## AAPM Integration Ideas
-- Transcribe APE/curriculum committee meetings → auto-generate minutes → store in scheduler
-- Attach transcripts to schedule review sessions
-- Voice notes from coordinators → action items extracted automatically
-- MCP tool `generate_minutes` already works — just needs a UI trigger in AAPM frontend
+- [x] Roster + rotation vocabulary pulled from AAPM Postgres → injected into minutes prompt (2026-04-21)
+- [x] Action items extracted and routed to Apple Reminders automatically (2026-04-21)
+- [ ] Transcribe APE/curriculum committee meetings → auto-generate minutes → store back in AAPM
+- [ ] Attach transcripts to schedule review sessions
+- [ ] Calendar matching: use recording timestamp to look up the meeting in Google Calendar, auto-fill title + attendees
+- [ ] MCP tool `generate_minutes` UI trigger in AAPM frontend

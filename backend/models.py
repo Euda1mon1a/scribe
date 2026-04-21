@@ -41,6 +41,7 @@ class MinutesResult(BaseModel):
     duration_seconds: float
     metadata: Optional[AudioMetadata] = None
     meeting_type: Optional[str] = None
+    title: Optional[str] = None
 
 
 class BatchItem(BaseModel):
@@ -52,6 +53,7 @@ class BatchItem(BaseModel):
     error: Optional[str] = None
     metadata: Optional[AudioMetadata] = None
     meeting_type: Optional[str] = None
+    title: Optional[str] = None
 
 
 class BatchResult(BaseModel):

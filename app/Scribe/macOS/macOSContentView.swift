@@ -107,7 +107,7 @@ struct MacContentView: View {
                 )
                 .padding(20)
         )
-        .onDrop(of: [.fileURL], isTargeted: $vm.isDragging) { providers in
+        .onDrop(of: Self.droppableTypes, isTargeted: $vm.isDragging) { providers in
             handleDrop(providers)
         }
     }
@@ -375,33 +375,85 @@ struct MacContentView: View {
 
     // MARK: - Logic
 
-    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        // Collect all dropped file URLs
-        var urls: [URL] = []
-        let group = DispatchGroup()
+    // Broad list so Voice Memos, Mail, Photos, Finder, etc. all get past SwiftUI's type filter.
+    // The handler sorts out what's actually usable.
+    static let droppableTypes: [UTType] = [
+        .fileURL, .audio, .movie, .audiovisualContent,
+        .mpeg4Audio, .mpeg4Movie, .mp3, .wav, .aiff,
+        .item,
+    ]
 
-        for provider in providers {
-            group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+    // Type identifiers we try, in priority order, when materializing a dropped item.
+    private static let preferredLoadTypes: [String] = [
+        UTType.fileURL.identifier,
+        UTType.audio.identifier,
+        UTType.movie.identifier,
+        UTType.audiovisualContent.identifier,
+        UTType.mpeg4Audio.identifier,
+        UTType.mp3.identifier,
+        UTType.wav.identifier,
+        UTType.mpeg4Movie.identifier,
+    ]
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+
+        let dropDest = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("scribe-drop-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dropDest, withIntermediateDirectories: true)
+
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await Self.loadFile(from: provider, into: dropDest) {
                     urls.append(url)
                 }
-                group.leave()
             }
-        }
-
-        group.notify(queue: .main) {
             if urls.count == 1 {
-                Task { @MainActor in
-                    await vm.processFile(urls[0])
-                }
+                await vm.processFile(urls[0])
             } else if urls.count > 1 {
-                Task { @MainActor in
-                    await vm.processBatch(urls)
-                }
+                await vm.processBatch(urls)
+            } else {
+                try? FileManager.default.removeItem(at: dropDest)
             }
         }
         return true
+    }
+
+    private static func loadFile(from provider: NSItemProvider, into dest: URL) async -> URL? {
+        // Pick the most specific type identifier the provider advertises.
+        let typeId = preferredLoadTypes.first(where: { provider.hasItemConformingToTypeIdentifier($0) })
+            ?? provider.registeredTypeIdentifiers.first
+        guard let typeId else { return nil }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+            // loadFileRepresentation materializes file promises into a temp file. The URL is
+            // only valid inside this closure — we must copy it to a location we own before returning.
+            provider.loadFileRepresentation(forTypeIdentifier: typeId) { tempURL, _ in
+                guard let tempURL else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let name = tempURL.lastPathComponent.isEmpty
+                    ? "drop-\(UUID().uuidString).m4a"
+                    : tempURL.lastPathComponent
+                var stable = dest.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: stable.path) {
+                    let stem = stable.deletingPathExtension().lastPathComponent
+                    let ext = stable.pathExtension
+                    let suffix = UUID().uuidString.prefix(8)
+                    stable = dest.appendingPathComponent("\(stem)-\(suffix).\(ext)")
+                }
+                do {
+                    try FileManager.default.copyItem(at: tempURL, to: stable)
+                    continuation.resume(returning: stable)
+                } catch {
+                    NSLog("Scribe drop: copy failed from %@ to %@: %@",
+                          tempURL.path, stable.path, error.localizedDescription)
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
     }
 
     private func openFile() {

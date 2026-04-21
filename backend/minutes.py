@@ -8,6 +8,8 @@ import time
 
 import httpx
 
+from backend.roster import get_roster_context
+
 logger = logging.getLogger(__name__)
 
 # --- Configuration (all overridable via environment) ---
@@ -108,10 +110,11 @@ MINUTES_PROMPT = """You are an expert meeting-minutes writer. Given the transcri
 - **Action Items** (task, owner, deadline if mentioned)
 - **Next Steps / Follow-ups**
 
-IMPORTANT: On the very first line of your response, output ONLY the meeting type tag in this exact format:
+IMPORTANT: On the very first two lines of your response, output ONLY these tags:
 MEETING_TYPE: <type>
+TITLE: <6-10 word descriptive title capturing the main topic, suitable as a filename — no colons, slashes, or quotes>
 
-Then output the full minutes below it.
+Then output the full minutes below them.
 
 Be concise. Attribute statements to speakers where the transcript makes it clear. Use the reference information above to correct name spellings and identify roles. Do not fabricate information not present in the transcript.
 
@@ -123,26 +126,38 @@ TRANSCRIPT:
 MEETING MINUTES:"""
 
 
-def _parse_meeting_type(content: str) -> tuple[str | None, str]:
-    """Extract MEETING_TYPE tag from LLM output. Returns (meeting_type, cleaned_content)."""
-    lines = content.strip().split("\n", 1)
-    if lines and lines[0].startswith("MEETING_TYPE:"):
-        meeting_type = lines[0].split(":", 1)[1].strip()
-        remainder = lines[1].strip() if len(lines) > 1 else ""
-        return meeting_type, remainder
-    return None, content
+def _parse_meta(content: str) -> tuple[str | None, str | None, str]:
+    """Extract MEETING_TYPE and TITLE tags from LLM output. Returns (meeting_type, title, cleaned_content)."""
+    meeting_type: str | None = None
+    title: str | None = None
+    lines = content.strip().split("\n")
+    idx = 0
+    while idx < len(lines) and idx < 3:
+        stripped = lines[idx].strip()
+        if stripped.startswith("MEETING_TYPE:"):
+            meeting_type = stripped.split(":", 1)[1].strip() or None
+        elif stripped.startswith("TITLE:"):
+            title = stripped.split(":", 1)[1].strip() or None
+        else:
+            break
+        idx += 1
+    remainder = "\n".join(lines[idx:]).strip()
+    return meeting_type, title, remainder
 
 
-async def generate_minutes(transcript: str, metadata: dict[str, str | None] | None = None) -> tuple[str, str | None]:
+async def generate_minutes(transcript: str, metadata: dict[str, str | None] | None = None) -> tuple[str, str | None, str | None]:
     if not _ensure_tunnel():
-        return "*(Minutes generation unavailable — cannot reach LLM)*\n\nRaw transcript attached above.", None
+        return "*(Minutes generation unavailable — cannot reach LLM)*\n\nRaw transcript attached above.", None, None
 
-    # Query RAG for context (names, roles, etc.)
-    rag_text = await _query_rag("faculty residents roster names roles")
+    # Prefer the roster DB (deterministic, structured) over generic RAG for name/role lookup.
+    # If the roster is empty (disabled / fetch failed), fall back to the RAG MCP server if configured.
+    roster_text = await get_roster_context()
+    if not roster_text:
+        roster_text = await _query_rag("faculty residents roster names roles")
     rag_context = ""
-    if rag_text:
-        rag_context = f"**Reference information (use to correct name spellings and identify roles):**\n{rag_text}\n\n"
-        logger.info("RAG context injected (%d chars)", len(rag_text))
+    if roster_text:
+        rag_context = f"**Reference information (use to correct name spellings and identify roles):**\n{roster_text}\n\n"
+        logger.info("Roster/RAG context injected (%d chars)", len(roster_text))
 
     # Build metadata context string
     metadata_context = ""
@@ -178,11 +193,11 @@ async def generate_minutes(transcript: str, metadata: dict[str, str | None] | No
             # Strip <think> reasoning tags if present (Qwen/DeepSeek)
             content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL)
             content = re.sub(r"^Thinking Process:.*?(?=^#|\Z)", "", content, flags=re.DOTALL | re.MULTILINE)
-            meeting_type, cleaned = _parse_meeting_type(content.strip())
-            return cleaned, meeting_type
+            meeting_type, title, cleaned = _parse_meta(content.strip())
+            return cleaned, meeting_type, title
         except httpx.ConnectError:
             logger.warning("Could not reach LLM at %s", QWEN_URL)
-            return "*(Minutes generation unavailable — LLM not reachable)*\n\nRaw transcript attached above.", None
+            return "*(Minutes generation unavailable — LLM not reachable)*\n\nRaw transcript attached above.", None, None
         except Exception:
             logger.exception("Minutes generation failed")
-            return "*(Minutes generation failed — see backend logs)*", None
+            return "*(Minutes generation failed — see backend logs)*", None, None

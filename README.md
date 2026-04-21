@@ -75,7 +75,12 @@ All configuration is via environment variables. None are required — the backen
 | `SCRIBE_LLM_LOCAL_PORT` | `18080` | Local port for SSH tunnel |
 | `SCRIBE_LLM_TIMEOUT` | `300` | LLM request timeout (seconds) |
 | `SCRIBE_RAG_URL` | *(empty)* | Optional RAG MCP endpoint for name/role correction |
+| `SCRIBE_MEDGEMMA_URL` | *(empty)* | MedGemma endpoint for medical term correction (e.g. `http://127.0.0.1:8086/v1/chat/completions`) |
+| `SCRIBE_MEDGEMMA_MODEL` | `mlx-community/medgemma-1.5-4b-it-4bit` | MedGemma model name |
 | `SCRIBE_DEVONTHINK_GROUP` | *(empty)* | DEVONthink group UUID for export (saves to inbox if unset) |
+| `SCRIBE_REMINDERS_LIST` | *(empty)* | Apple Reminders list name. If set, action items from every meeting are auto-pushed to this list. |
+| `SCRIBE_ROSTER_DB_URL` | *(empty)* | Postgres URL for a `people` + `rotation_templates` roster (AAPM schema). Enables name/role and rotation-code correction in minutes. |
+| `SCRIBE_ROSTER_TTL_SECONDS` | `3600` | How long to cache the roster lookup before re-querying. |
 
 ### Example setups
 
@@ -99,6 +104,51 @@ scribe
 scribe
 # Just use "Transcript Only" mode in the app, or the /transcribe API endpoint
 ```
+
+## Drop-and-Forget Workflow
+
+Three ingestion paths into the backend, pick any:
+
+1. **macOS app drag-drop.** Drag from Finder, Voice Memos, Mail, or any app that exports audio. File promises are handled, so Voice Memos recordings don't need to be exported to a file first.
+2. **Inbox watch folder.** The backend polls `~/Documents/Scribe-Inbox/` every 10s. Drop a file in, walk away. Results land in `~/Documents/scribe-output/` as `YYYY-MM-DD — {title}.md`, and the source file moves to `Scribe-Inbox/processed/`. Processing is sequential — no model contention on batch drops.
+3. **MCP / HTTP endpoints.** `/minutes`, `/minutes/path`, `/batch/minutes` — documented under [MCP Integration](#mcp-integration) and [API](#api).
+
+Output filenames use recording date (from ffprobe `creation_time` — Voice Memos embed this) plus the LLM-generated title. Action items, if you've wired up `SCRIBE_REMINDERS_LIST`, push to Apple Reminders automatically as the minutes land.
+
+## Roster Context
+
+If the minutes prompt has a `**Reference information…**` block, it comes from `SCRIBE_ROSTER_DB_URL`. The backend queries:
+
+- `people` table → formatted as Faculty (with roles) + Residents by PGY level
+- `rotation_templates` table → `code: name` lines for every non-archived rotation
+
+The LLM uses these to correct misspellings ("Dr. Mayle" → "Dr. Mayell") and preserve exact rotation codes ("FMIT-PGY1", "HILO-PGY3", "NF-CARDIO"). Results are cached in-process for `SCRIBE_ROSTER_TTL_SECONDS`. Failures fall back to the stale cache, or to `SCRIBE_RAG_URL` if that's configured.
+
+The schema expected here is the one used by [AAPM](https://github.com/Euda1mon1a/Autonomous-Assignment-Program-Manager). If you don't have that, leave the var unset — minutes still generate, just without the reference block.
+
+## Running as a Background Service
+
+To keep the backend alive across reboots, drop a LaunchAgent at `~/Library/LaunchAgents/com.<yourname>.scribe.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>Label</key><string>com.yourname.scribe</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/path/to/scribe/scripts/launch.sh</string>
+    </array>
+    <key>WorkingDirectory</key><string>/path/to/scribe</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/scribe.log</string>
+    <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/scribe.err.log</string>
+</dict></plist>
+```
+
+`launch.sh` auto-loads `.env` and prefers the project venv (`./.venv/bin/python`) if present. Manage with `launchctl {load,unload,kickstart} …`.
 
 ## MCP Integration
 
@@ -172,6 +222,38 @@ That's the whole setup. Your AI assistant can handle the rest — it'll have acc
 | `/output/list` | GET | List saved outputs |
 | `/output/latest` | GET | Latest output as markdown |
 | `/export/devonthink` | POST | Save to DEVONthink (macOS) |
+
+## Medical Transcription
+
+For clinical audio (dictation, encounter notes), ASR models often stumble on medical terminology. An optional post-processing step through [MedGemma](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit) (4B, runs locally on Apple Silicon) corrects domain-specific errors without sending data off-machine.
+
+**Example correction (real 22s clinical dictation):**
+| ASR Output | After MedGemma |
+|-----------|---------------|
+| "lungs clear **oscillation** bilaterally" | "lungs clear **auscultation** bilaterally" |
+
+To enable, set the MedGemma endpoint:
+
+```bash
+export SCRIBE_MEDGEMMA_URL=http://127.0.0.1:8086/v1/chat/completions
+export SCRIBE_MEDGEMMA_MODEL=mlx-community/medgemma-1.5-4b-it-4bit
+scribe
+```
+
+The correction step adds ~0.5-1s per transcript and only modifies medical terminology — all other words pass through unchanged. MedGemma runs entirely on your local GPU; no PHI leaves the machine.
+
+See also: [ChartNote](https://github.com/Euda1mon1a/chartnote) for full clinical note generation (SOAP, procedure, etc.) using the same Parakeet + MedGemma pipeline.
+
+### ASR Engine Benchmarks
+
+Tested on 22s clinical dictation (M5 Max, March 2026):
+
+| Engine | Size | Backend | Inference | RTF | Quality |
+|--------|------|---------|-----------|-----|---------|
+| **Parakeet TDT** | 0.6B | MLX | **0.3s** | **0.012** | Clean, minor medical term errors |
+| Cohere Transcribe | 2B | torch/MPS | 3.4s | 0.157 | Hallucinated multilingual output |
+
+Parakeet TDT remains the default. Cohere Transcribe (released 2026-03-26) showed strong benchmark numbers on long-form English but hallucinated on short clinical audio. The benchmark script is at `scripts/benchmark_asr.py`.
 
 ## Architecture
 
