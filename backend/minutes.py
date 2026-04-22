@@ -8,6 +8,7 @@ import time
 
 import httpx
 
+from backend.rag import get_rag_context, make_query_from_transcript
 from backend.roster import get_roster_context
 
 logger = logging.getLogger(__name__)
@@ -98,17 +99,22 @@ async def _query_rag(query: str) -> str:
     return ""
 
 
-MINUTES_PROMPT = """You are an expert meeting-minutes writer. Given the transcript below, produce structured meeting minutes in Markdown.
+MINUTES_PROMPT = """You are an expert meeting-minutes writer for a Family Medicine residency program (Tripler Army Medical Center). Produce detailed, structured meeting minutes in Markdown from the transcript below.
 
-{metadata_context}{rag_context}Include:
-- **Date / Location** (use the recording date provided if available, otherwise infer from context)
-- **Meeting Type** (classify as one of: CCC, PEC, Faculty Meeting, Didactics, Board Review, M&M, Journal Club, Grand Rounds, Huddle, Admin, Other)
-- **Attendees** (names and roles mentioned)
-- **Summary** (2-3 sentence overview)
-- **Agenda Items** (each topic discussed, with key points)
-- **Decisions Made** (any votes, approvals, or conclusions)
-- **Action Items** (task, owner, deadline if mentioned)
-- **Next Steps / Follow-ups**
+{metadata_context}{rag_context}Required sections, in order:
+- **Date / Location** (use the recording date provided if available; infer location from context)
+- **Meeting Type** (classify as one of: CCC, PEC, APE, Faculty Meeting, Didactics, Board Review, M&M, Journal Club, Grand Rounds, Huddle, Admin, Other)
+- **Attendees** — Named faculty + residents you can identify from the transcript (who spoke, who was addressed, who presented). Group as Faculty / Residents (by PGY level). Use the roster above to get spellings and roles right. DO NOT copy the full roster — only list people the transcript gives evidence for. Note absent members if mentioned (e.g., "Dr. X — absent, night float").
+- **Summary** (3-5 sentences — what was discussed, what was decided, what's next)
+- **Agenda Items** — For each topic/proposal:
+  - **Presenter:** Name the specific person who presented, inferred from transcript cues ("I'd like to present...", "Dr. X's proposal", "presented by..."). If unclear, say "unclear".
+  - **Summary:** What was proposed or discussed
+  - **Discussion highlights:** Specific arguments, numbers, alternatives raised — preserve quantitative detail (block counts, vote splits mid-discussion, specific dates mentioned)
+  - **Vote / Outcome:** Exact vote counts if taken (e.g., "13 in favor, 4 opposed"); note recounts and any split votes across sub-items (e.g., separate PGY1/PGY2/PGY3 votes)
+  - **Priority:** If the meeting ranked proposals, capture the ranking
+- **Decisions Made** — Synthesized list of what was approved, rescinded, or deferred
+- **Action Items** — Markdown table with columns: Task | Owner | Deadline (use "TBD" when unstated)
+- **Next Steps / Follow-ups** — What happens between this meeting and the next
 
 IMPORTANT: On the very first two lines of your response, output ONLY these tags:
 MEETING_TYPE: <type>
@@ -116,7 +122,7 @@ TITLE: <6-10 word descriptive title capturing the main topic, suitable as a file
 
 Then output the full minutes below them.
 
-Be concise. Attribute statements to speakers where the transcript makes it clear. Use the reference information above to correct name spellings and identify roles. Do not fabricate information not present in the transcript.
+Do not fabricate. Prefer accurate-with-gaps to invented-but-complete. Use the domain reference above to decode acronyms (FMIT, PCU, CCC, PEC, APE, ACGME, etc.) and understand scheduling policies in context. When the transcript is ambiguous about attribution, say so — don't guess.
 
 ---
 TRANSCRIPT:
@@ -149,15 +155,31 @@ async def generate_minutes(transcript: str, metadata: dict[str, str | None] | No
     if not _ensure_tunnel():
         return "*(Minutes generation unavailable — cannot reach LLM)*\n\nRaw transcript attached above.", None, None
 
-    # Prefer the roster DB (deterministic, structured) over generic RAG for name/role lookup.
-    # If the roster is empty (disabled / fetch failed), fall back to the RAG MCP server if configured.
+    # Build combined reference context: roster (people + rotations) first, then domain docs
+    # retrieved via local RAG (AAPM rag-knowledge). The MCP RAG remains as a legacy fallback
+    # for setups that have it wired, but the local RAG takes precedence if configured.
     roster_text = await get_roster_context()
-    if not roster_text:
-        roster_text = await _query_rag("faculty residents roster names roles")
-    rag_context = ""
+    domain_context = await get_rag_context(make_query_from_transcript(transcript))
+    if not roster_text and not domain_context:
+        # Last-resort fallback to the MCP RAG if neither local source is configured
+        mcp_text = await _query_rag("faculty residents roster names roles scheduling")
+        if mcp_text:
+            domain_context = f"**Domain reference (MCP RAG):**\n{mcp_text}"
+
+    rag_blocks: list[str] = []
     if roster_text:
-        rag_context = f"**Reference information (use to correct name spellings and identify roles):**\n{roster_text}\n\n"
-        logger.info("Roster/RAG context injected (%d chars)", len(roster_text))
+        rag_blocks.append(
+            "**Program roster (use for spellings and roles — only list people the transcript names):**\n"
+            + roster_text
+        )
+    if domain_context:
+        rag_blocks.append(domain_context)
+    rag_context = ("\n\n".join(rag_blocks) + "\n\n") if rag_blocks else ""
+    if rag_blocks:
+        logger.info(
+            "Reference context injected (roster=%d chars, domain=%d chars)",
+            len(roster_text), len(domain_context),
+        )
 
     # Build metadata context string
     metadata_context = ""
@@ -183,16 +205,33 @@ async def generate_minutes(transcript: str, metadata: dict[str, str | None] | No
                 json={
                     "model": QWEN_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 4096,
+                    # 16384 gives thinking-mode models (Gemma 4, Qwen 3.5) headroom for
+                    # internal reasoning + detailed multi-proposal meeting minutes.
+                    "max_tokens": int(os.environ.get("SCRIBE_LLM_MAX_TOKENS", "16384")),
                     "temperature": 0.3,
                 },
             )
             resp.raise_for_status()
             data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-            # Strip <think> reasoning tags if present (Qwen/DeepSeek)
+            message = data["choices"][0].get("message", {})
+            finish = data["choices"][0].get("finish_reason")
+            # Some MLX thinking-mode responses put text only in `reasoning` when the
+            # model ran out of budget before emitting the final `content`. Prefer content;
+            # fall back to reasoning so partial output is still usable.
+            content = message.get("content") or ""
+            if not content.strip():
+                reasoning = message.get("reasoning") or ""
+                if reasoning.strip():
+                    logger.warning(
+                        "LLM returned empty content (finish=%s); falling back to reasoning field (%d chars)",
+                        finish, len(reasoning),
+                    )
+                    content = reasoning
+            # Strip <think> reasoning tags if present (Qwen/DeepSeek inline variants)
             content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL)
             content = re.sub(r"^Thinking Process:.*?(?=^#|\Z)", "", content, flags=re.DOTALL | re.MULTILINE)
+            if finish == "length":
+                logger.warning("LLM output was cut off by max_tokens — consider raising SCRIBE_LLM_MAX_TOKENS")
             meeting_type, title, cleaned = _parse_meta(content.strip())
             return cleaned, meeting_type, title
         except httpx.ConnectError:

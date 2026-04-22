@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import re
 import shutil
@@ -30,6 +31,7 @@ _FILE_STABILITY_SECONDS = 2.0
 _INBOX_EXTS = {
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".mpeg", ".mpg",
     ".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac", ".wma",
+    ".qta",  # Apple Voice Memos drag-export (QuickTime container)
 }
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -72,17 +74,29 @@ def _sanitize_for_filename(s: str, max_len: int = 80) -> str:
     return cleaned or "untitled"
 
 
+def _source_tag(source_name: str, length: int = 6) -> str:
+    """Short, stable suffix from the source filename so {date + LLM title} collisions don't clobber files."""
+    digest = hashlib.sha1(source_name.encode("utf-8", errors="replace")).hexdigest()
+    return digest[:length]
+
+
 def _build_output_stem(
     source_name: str,
     title: str | None,
     recording_date: str | None,
 ) -> str:
-    """Compose filename stem: '{date} — {title_or_source_stem}'."""
+    """Compose filename stem: '{date} — {title_or_source_stem} [{tag}]'.
+
+    The source-derived tag is always included; two recordings with the same
+    recording date and same LLM-generated title will still end up in distinct
+    files (and the tag is stable if you re-process the same source file).
+    """
     label = _sanitize_for_filename(title) if title else _sanitize_for_filename(Path(source_name).stem)
+    tag = _source_tag(source_name)
     if recording_date:
         date_part = recording_date.split(" ", 1)[0]  # "YYYY-MM-DD HH:MM" -> "YYYY-MM-DD"
-        return f"{date_part} — {label}"
-    return label
+        return f"{date_part} — {label} [{tag}]"
+    return f"{label} [{tag}]"
 
 
 def _persist_output(
@@ -167,11 +181,10 @@ async def _watch_loop() -> None:
     WATCH_DIR.mkdir(parents=True, exist_ok=True)
     PROCESSED_DIR.mkdir(exist_ok=True)
     logger.info("Inbox watcher active: %s", WATCH_DIR)
-    # Treat files already present at startup as seen so we don't reprocess leftovers.
-    seen: set[Path] = {
-        f.resolve() for f in WATCH_DIR.iterdir()
-        if f.is_file() and not f.name.startswith(".")
-    }
+    # Process everything already in the inbox on startup. The normal success path
+    # moves files to processed/, so any file still here means it wasn't handled yet
+    # (crash mid-flight, newly-supported extension, or just a pending drop).
+    seen: set[Path] = set()
     while True:
         try:
             await asyncio.sleep(_WATCH_POLL_SECONDS)
