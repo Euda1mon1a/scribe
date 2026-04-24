@@ -104,7 +104,10 @@ MINUTES_PROMPT = """You are an expert meeting-minutes writer for a Family Medici
 {metadata_context}{rag_context}Required sections, in order:
 - **Date / Location** (use the recording date provided if available; infer location from context)
 - **Meeting Type** (classify as one of: CCC, PEC, APE, Faculty Meeting, Didactics, Board Review, M&M, Journal Club, Grand Rounds, Huddle, Admin, Other)
-- **Attendees** — Named faculty + residents you can identify from the transcript (who spoke, who was addressed, who presented). Group as Faculty / Residents (by PGY level). Use the roster above to get spellings and roles right. DO NOT copy the full roster — only list people the transcript gives evidence for. Note absent members if mentioned (e.g., "Dr. X — absent, night float").
+- **Attendees** — Group as Faculty / Residents (by PGY level). Rules:
+  - For **program-wide governance meetings** (APE, CCC, PEC, Faculty Meeting): attendance is assumed program-wide; list ALL faculty + residents from the roster above. Note absent members if the transcript calls them out (e.g., "Dr. X — absent, night float").
+  - For **smaller meetings** (Huddle, Admin, 1-on-1, Didactics): list only people the transcript names (who spoke or was addressed).
+  - Always use the roster spellings and roles (don't invent).
 - **Summary** (3-5 sentences — what was discussed, what was decided, what's next)
 - **Agenda Items** — For each topic/proposal:
   - **Presenter:** Name the specific person who presented, inferred from transcript cues ("I'd like to present...", "Dr. X's proposal", "presented by..."). If unclear, say "unclear".
