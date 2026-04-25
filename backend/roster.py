@@ -2,6 +2,16 @@
 
 Set SCRIBE_ROSTER_DB_URL=postgresql://... to enable. If unset, the module is a no-op.
 Results are cached in-process for ROSTER_TTL_SECONDS to avoid hammering the DB.
+
+KNOWN GAP — academic year alignment:
+    AAPM's `people.pgy_level` reflects the *currently loaded* academic year in AAPM,
+    which is not always the same as the AY when a meeting was recorded. As of
+    2026-04-25 AAPM is configured for AY 26-27 while real-world is mid AY 25-26;
+    AY 25-26 was deleted from AAPM. So a resident showing as PGY3 here may have
+    been PGY2 at the recording date, and the actual AY 25-26 PGY3s are absent
+    from the roster entirely. Going forward (when AAPM tracks the current AY),
+    the data lines up. For retrospective compiles, expect to hand-edit PGY
+    annotations on attendee lists.
 """
 from __future__ import annotations
 
