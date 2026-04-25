@@ -76,7 +76,14 @@ Benchmark script: `scripts/benchmark_asr.py`
 ## AAPM Integration Ideas
 - [x] Roster + rotation vocabulary pulled from AAPM Postgres → injected into minutes prompt (2026-04-21)
 - [x] Action items extracted and routed to Apple Reminders automatically (2026-04-21)
+- [x] APE memo compile PoC (2026-04-21): synthesizes Part I slides + Part III scribed minutes + supporting PDFs (Faculty/Resident Survey, Wellbeing) + prior-year memo into Army GME memorandum format (.md + .docx via pandoc reference-doc). See `scripts/compile_ape.py`.
+- [ ] Productionize APE compile into `scribe compile-ape --year YY-YY` with auto-discovery of standard file paths (Part I, supporting surveys, Part III latest, prior memo, output dir). Today's PoC works but requires explicit paths each run.
+- [ ] Calendar matching: use recording_date to look up the meeting in Google Calendar (MCP already configured), auto-fill title + attendees in minutes. ~50 LoC; deferred until meaningful pain felt from manual title fill.
+- [ ] Two-pass minutes / revision workflow: first pass generates, second pass takes user-supplied corrections (e.g., "Sports presenter was Maher, not Hernandez") and regenerates. Addresses the cases where Parakeet drops/garbles a name and the LLM has nothing to attribute correctly.
+- [ ] AAPM AY-shift roster offset: when meeting recording_date falls in an AY older than AAPM's currently-loaded planning year, shift PGY annotations down by the year delta. Not urgent; resolves itself going forward as AAPM tracks current AY. See header note in `backend/roster.py`.
 - [ ] Transcribe APE/curriculum committee meetings → auto-generate minutes → store back in AAPM
 - [ ] Attach transcripts to schedule review sessions
-- [ ] Calendar matching: use recording timestamp to look up the meeting in Google Calendar, auto-fill title + attendees
 - [ ] MCP tool `generate_minutes` UI trigger in AAPM frontend
+
+## Mini Deployment (Deferred)
+The Mini's `~/workspace/scribe` is a Mar-31-era file copy (no `.git`, only `backend/`), running on `0.0.0.0:8890` against the shared `~/.mlx-server-env`. Cleanup, when ready: kill that LaunchAgent, `git clone` fresh into a dedicated `~/.scribe-env/`, repoint LaunchAgent. Held while other Mini work is in flight.
