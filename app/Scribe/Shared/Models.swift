@@ -70,11 +70,17 @@ struct HealthResponse: Codable {
     let status: String
     let modelLoaded: Bool
     let modelName: String?
+    let inboxProcessing: Bool
+    let inboxFilename: String?
+    let inboxPending: Int
 
     enum CodingKeys: String, CodingKey {
         case status
         case modelLoaded = "model_loaded"
         case modelName = "model_name"
+        case inboxProcessing = "inbox_processing"
+        case inboxFilename = "inbox_filename"
+        case inboxPending = "inbox_pending"
     }
 }
 

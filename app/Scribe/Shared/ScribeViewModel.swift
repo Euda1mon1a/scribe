@@ -31,6 +31,33 @@ final class ScribeViewModel {
     // Recent outputs
     var recentOutputs: [OutputEntry] = []
 
+    // Inbox auto-processing state — populated by the folder watcher and /health polling.
+    var inboxProcessing = false
+    var inboxProcessingFile: String? = nil
+    var inboxPending: Int = 0
+    var inboxArrival: String? = nil
+    /// Bumped each time a new file lands so SwiftUI can fire `.symbolEffect(.bounce, value:)`.
+    var inboxArrivalTick: Int = 0
+
+    @ObservationIgnored
+    private var inboxWatcher: DispatchSourceFileSystemObject?
+    @ObservationIgnored
+    private var healthPollTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var lastInboxSnapshot: Set<String> = []
+    @ObservationIgnored
+    private var lastInboxProcessing = false
+
+    private var inboxDirURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return docs.appendingPathComponent("Scribe-Inbox", isDirectory: true)
+    }
+
+    private static let inboxExts: Set<String> = [
+        "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "mpeg", "mpg",
+        "mp3", "m4a", "wav", "flac", "ogg", "opus", "aac", "wma", "qta",
+    ]
+
     var hasResults: Bool { !transcript.isEmpty || !batchItems.isEmpty }
     var isBatchResult: Bool { !batchItems.isEmpty }
 
@@ -38,7 +65,13 @@ final class ScribeViewModel {
         do {
             let health = try await APIClient.shared.checkHealth()
             backendReady = health.modelLoaded
-            if backendReady {
+            inboxProcessing = health.inboxProcessing
+            inboxProcessingFile = health.inboxFilename
+            inboxPending = health.inboxPending
+            // Refresh recents when an inbox run finishes so the new output shows up.
+            let justFinished = lastInboxProcessing && !health.inboxProcessing
+            lastInboxProcessing = health.inboxProcessing
+            if backendReady && (recentOutputs.isEmpty || justFinished) {
                 await loadRecentOutputs()
             }
         } catch {
@@ -165,5 +198,98 @@ final class ScribeViewModel {
         )
         center.add(request)
         #endif
+    }
+
+    // MARK: - Inbox folder watcher
+    //
+    // The Python backend polls Scribe-Inbox/ every 10s and processes whatever
+    // it finds. This watcher lets the GUI react instantly when a file lands —
+    // before the backend has noticed — so we can pulse the icon and show a
+    // chip. Once the backend picks the file up, /health polling drives the
+    // longer "currently processing" state (see startHealthPolling).
+
+    func startInboxWatcher() {
+        stopInboxWatcher()
+        try? FileManager.default.createDirectory(at: inboxDirURL, withIntermediateDirectories: true)
+        let fd = open(inboxDirURL.path, O_EVTONLY)
+        guard fd >= 0 else {
+            NSLog("Scribe inbox watcher: open(O_EVTONLY) failed for %@", inboxDirURL.path)
+            return
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .delete, .rename],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            self?.handleInboxChange()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        // Seed snapshot so existing files don't trigger a phantom arrival.
+        lastInboxSnapshot = currentInboxFilenames()
+        inboxWatcher = source
+        source.resume()
+    }
+
+    func stopInboxWatcher() {
+        inboxWatcher?.cancel()
+        inboxWatcher = nil
+    }
+
+    private func currentInboxFilenames() -> Set<String> {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: inboxDirURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+        ) else {
+            return []
+        }
+        return Set(
+            entries
+                .filter { Self.inboxExts.contains($0.pathExtension.lowercased()) }
+                .map { $0.lastPathComponent }
+        )
+    }
+
+    private func handleInboxChange() {
+        let now = currentInboxFilenames()
+        let arrived = now.subtracting(lastInboxSnapshot)
+        lastInboxSnapshot = now
+        guard let newest = arrived.sorted().last else { return }
+        inboxArrival = newest
+        inboxArrivalTick &+= 1
+        // Auto-clear the arrival chip after a short window. The "processing"
+        // chip from /health takes over once the backend picks the file up.
+        let snapshot = newest
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(15))
+            if self.inboxArrival == snapshot && !self.inboxProcessing {
+                self.inboxArrival = nil
+            }
+        }
+    }
+
+    // MARK: - Health polling
+
+    func startHealthPolling() {
+        stopHealthPolling()
+        healthPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.checkBackend()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    func stopHealthPolling() {
+        healthPollTask?.cancel()
+        healthPollTask = nil
+    }
+
+    deinit {
+        inboxWatcher?.cancel()
+        healthPollTask?.cancel()
     }
 }

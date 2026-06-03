@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import FastAPI, File, Query, UploadFile
@@ -36,6 +37,29 @@ _INBOX_EXTS = {
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _InboxState:
+    processing: bool = False
+    filename: str | None = None
+
+
+# Mutated only from the asyncio event loop (watch loop + /health), so no lock needed.
+_inbox_state = _InboxState()
+
+
+def _count_inbox_pending() -> int:
+    """Files currently waiting in the inbox, excluding the one being processed."""
+    if not WATCH_DIR.exists():
+        return 0
+    total = sum(
+        1 for f in WATCH_DIR.iterdir()
+        if f.is_file()
+        and not f.name.startswith(".")
+        and f.suffix.lower() in _INBOX_EXTS
+    )
+    return max(0, total - 1) if _inbox_state.processing else total
 
 
 @asynccontextmanager
@@ -200,6 +224,8 @@ async def _watch_loop() -> None:
                     continue
                 seen.add(resolved)
                 logger.info("Auto-processing inbox file: %s", f.name)
+                _inbox_state.processing = True
+                _inbox_state.filename = f.name
                 try:
                     await _process_inbox_file(f)
                     dest = PROCESSED_DIR / f.name
@@ -209,6 +235,9 @@ async def _watch_loop() -> None:
                     logger.info("Inbox file archived → %s", dest.name)
                 except Exception:
                     logger.exception("Inbox processing failed: %s", f.name)
+                finally:
+                    _inbox_state.processing = False
+                    _inbox_state.filename = None
         except asyncio.CancelledError:
             logger.info("Inbox watcher stopped.")
             raise
@@ -222,6 +251,9 @@ async def health():
         status="ok",
         model_loaded=engine.loaded,
         model_name=engine.model_name if engine.loaded else None,
+        inbox_processing=_inbox_state.processing,
+        inbox_filename=_inbox_state.filename,
+        inbox_pending=_count_inbox_pending(),
     )
 
 

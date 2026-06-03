@@ -18,7 +18,10 @@ struct MacContentView: View {
             }
         }
         .frame(minWidth: 700, minHeight: 500)
-        .task { await vm.checkBackend() }
+        .task {
+            vm.startInboxWatcher()
+            vm.startHealthPolling()
+        }
         .sheet(isPresented: $showingRecorder) {
             MacRecorderSheet(vm: vm)
         }
@@ -33,7 +36,13 @@ struct MacContentView: View {
             VStack(spacing: 12) {
                 Image(systemName: "waveform.badge.mic")
                     .font(.system(size: 48))
-                    .foregroundStyle(vm.isDragging ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(dropIconColor)
+                    .symbolEffect(.bounce, value: vm.inboxArrivalTick)
+                    .symbolEffect(
+                        .variableColor.iterative.reversing,
+                        options: .repeating,
+                        isActive: vm.inboxProcessing
+                    )
 
                 Text("Drop audio or video file here")
                     .font(.title2)
@@ -47,6 +56,12 @@ struct MacContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            inboxStatusChip
+                .padding(.top, 12)
+                .animation(.easeInOut(duration: 0.25), value: vm.inboxProcessing)
+                .animation(.easeInOut(duration: 0.25), value: vm.inboxArrival)
+                .animation(.easeInOut(duration: 0.25), value: vm.inboxPending)
 
             Picker(selection: $vm.mode) {
                 ForEach(ProcessingMode.allCases, id: \.self) { m in
@@ -110,6 +125,53 @@ struct MacContentView: View {
         .onDrop(of: Self.droppableTypes, isTargeted: $vm.isDragging) { providers in
             handleDrop(providers)
         }
+    }
+
+    // MARK: - Inbox Status
+
+    private var dropIconColor: Color {
+        if vm.isDragging { return .accentColor }
+        if vm.inboxProcessing { return .accentColor }
+        if vm.inboxArrival != nil { return .accentColor }
+        return .secondary
+    }
+
+    @ViewBuilder
+    private var inboxStatusChip: some View {
+        if vm.inboxProcessing, let name = vm.inboxProcessingFile {
+            inboxChip(
+                "Processing \(truncatedInboxName(name))",
+                systemImage: "waveform"
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let arrived = vm.inboxArrival {
+            inboxChip(
+                "New: \(truncatedInboxName(arrived))",
+                systemImage: "tray.and.arrow.down.fill"
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if vm.inboxPending > 0 {
+            inboxChip(
+                "\(vm.inboxPending) waiting in inbox",
+                systemImage: "tray.full",
+                muted: true
+            )
+            .transition(.opacity)
+        }
+    }
+
+    private func inboxChip(_ text: String, systemImage: String, muted: Bool = false) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.caption)
+            .foregroundStyle(muted ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .glassEffect(in: .capsule)
+    }
+
+    private func truncatedInboxName(_ name: String) -> String {
+        guard name.count > 32 else { return name }
+        return String(name.prefix(29)) + "..."
     }
 
     // MARK: - Recent List

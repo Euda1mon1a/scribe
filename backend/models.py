@@ -67,3 +67,6 @@ class HealthResponse(BaseModel):
     status: str
     model_loaded: bool
     model_name: Optional[str] = None
+    inbox_processing: bool = False
+    inbox_filename: Optional[str] = None
+    inbox_pending: int = 0
