@@ -223,6 +223,29 @@ That's the whole setup. Your AI assistant can handle the rest — it'll have acc
 | `/output/latest` | GET | Latest output as markdown |
 | `/export/devonthink` | POST | Save to DEVONthink (macOS) |
 
+### Ephemeral mode (programmatic callers)
+
+`/transcribe`, `/minutes`, `/minutes/path`, and the `/batch/minutes*` endpoints
+accept two backwards-compatible query flags. Both default to `true`, so existing
+behavior (and the macOS/iOS apps, MCP tools, and inbox watcher) is unchanged:
+
+| Flag | Default | Effect when `false` |
+|------|---------|---------------------|
+| `persist` | `true` | Do **not** write the transcript/minutes `.md` to `~/Documents/scribe-output/`; the response is returned only. |
+| `push_reminders` | `true` | Do **not** push action items to Apple Reminders. |
+
+This is for callers that keep their own system of record and don't want a second
+copy on disk. For example **AAPM** (the residency scheduler) stores committee
+minutes encrypted in its own database and calls:
+
+```bash
+curl -sF file=@meeting.m4a \
+  "http://127.0.0.1:8890/minutes?persist=false&push_reminders=false"
+```
+
+so no cleartext minutes land in `~/Documents/scribe-output/` and nothing is
+pushed to Reminders — AAPM's encrypted copy is the only durable record.
+
 ## Medical Transcription
 
 For clinical audio (dictation, encounter notes), ASR models often stumble on medical terminology. An optional post-processing step through [MedGemma](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit) (4B, runs locally on Apple Silicon) corrects domain-specific errors without sending data off-machine.

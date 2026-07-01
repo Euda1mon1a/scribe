@@ -75,6 +75,7 @@ Benchmark script: `scripts/benchmark_asr.py`
 
 ## AAPM Integration Ideas
 - [x] Roster + rotation vocabulary pulled from AAPM Postgres → injected into minutes prompt (2026-04-21)
+- [x] Ephemeral mode for AAPM: `persist=false` / `push_reminders=false` query flags on `/transcribe`, `/minutes`, `/minutes/path`, and `/batch/minutes*` (backwards-compatible, default `true`) so AAPM — which stores its own encrypted committee minutes — leaves no cleartext `.md` in `~/Documents/scribe-output/` and pushes nothing to Reminders (2026-06-30)
 - [x] Action items extracted and routed to Apple Reminders automatically (2026-04-21)
 - [x] APE memo compile PoC (2026-04-21): synthesizes Part I slides + Part III scribed minutes + supporting PDFs (Faculty/Resident Survey, Wellbeing) + prior-year memo into Army GME memorandum format (.md + .docx via pandoc reference-doc). See `scripts/compile_ape.py`.
 - [ ] Productionize APE compile into `scribe compile-ape --year YY-YY` with auto-discovery of standard file paths (Part I, supporting surveys, Part III latest, prior memo, output dir). Today's PoC works but requires explicit paths each run.

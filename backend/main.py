@@ -261,6 +261,14 @@ async def health():
 async def transcribe(
     file: UploadFile = File(...),
     format: OutputFormat = Query(OutputFormat.txt),
+    persist: bool = Query(
+        True,
+        description=(
+            "Write the transcript to ~/Documents/scribe-output. Set false for "
+            "ephemeral callers (e.g. AAPM) that store their own copy and want no "
+            "second copy on disk."
+        ),
+    ),
 ):
     tmp_path = _save_upload(file)
     try:
@@ -268,7 +276,8 @@ async def transcribe(
         meta = AudioMetadata(**meta_raw)
         result = engine.transcribe(tmp_path, fmt=format)
         result.metadata = meta
-        _persist_output(file.filename or "untitled", result.text, duration=result.duration_seconds, metadata=meta)
+        if persist:
+            _persist_output(file.filename or "untitled", result.text, duration=result.duration_seconds, metadata=meta)
         return result
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -291,18 +300,36 @@ async def transcribe_path(
 
 
 @app.post("/minutes", response_model=MinutesResult)
-async def minutes(file: UploadFile = File(...)):
+async def minutes(
+    file: UploadFile = File(...),
+    persist: bool = Query(
+        True,
+        description=(
+            "Write transcript+minutes to ~/Documents/scribe-output. Set false for "
+            "ephemeral callers (e.g. AAPM) that store their own encrypted copy."
+        ),
+    ),
+    push_reminders: bool = Query(
+        True,
+        description=(
+            "Push action items to Apple Reminders (when SCRIBE_REMINDERS_LIST is "
+            "set). Set false for ephemeral callers."
+        ),
+    ),
+):
     tmp_path = _save_upload(file)
     try:
         meta_raw = extract_metadata(tmp_path)
         meta = AudioMetadata(**meta_raw)
         result = engine.transcribe(tmp_path, fmt=OutputFormat.txt)
         mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
-        _persist_output(
-            file.filename or "untitled", result.text, mins,
-            result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title,
-        )
-        await _push_reminders_hook(mins, title, meeting_type)
+        if persist:
+            _persist_output(
+                file.filename or "untitled", result.text, mins,
+                result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title,
+            )
+        if push_reminders:
+            await _push_reminders_hook(mins, title, meeting_type)
         return MinutesResult(
             transcript=result.text,
             minutes=mins,
@@ -316,7 +343,17 @@ async def minutes(file: UploadFile = File(...)):
 
 
 @app.post("/batch/minutes", response_model=BatchResult)
-async def batch_minutes(files: list[UploadFile] = File(...)):
+async def batch_minutes(
+    files: list[UploadFile] = File(...),
+    persist: bool = Query(
+        True,
+        description="Write each result to ~/Documents/scribe-output. Set false for ephemeral callers.",
+    ),
+    push_reminders: bool = Query(
+        True,
+        description="Push action items to Apple Reminders. Set false for ephemeral callers.",
+    ),
+):
     """Process multiple files sequentially — transcribe + generate minutes for each."""
     items: list[BatchItem] = []
     for upload in files:
@@ -327,8 +364,10 @@ async def batch_minutes(files: list[UploadFile] = File(...)):
             meta = AudioMetadata(**meta_raw)
             result = engine.transcribe(tmp_path, fmt=OutputFormat.txt)
             mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
-            _persist_output(fname, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
-            await _push_reminders_hook(mins, title, meeting_type)
+            if persist:
+                _persist_output(fname, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
+            if push_reminders:
+                await _push_reminders_hook(mins, title, meeting_type)
             items.append(BatchItem(
                 filename=fname, transcript=result.text, minutes=mins,
                 duration_seconds=result.duration_seconds, status="ok",
@@ -348,7 +387,17 @@ async def batch_minutes(files: list[UploadFile] = File(...)):
 
 
 @app.post("/batch/minutes/paths", response_model=BatchResult)
-async def batch_minutes_paths(paths: list[str]):
+async def batch_minutes_paths(
+    paths: list[str],
+    persist: bool = Query(
+        True,
+        description="Write each result to ~/Documents/scribe-output. Set false for ephemeral callers.",
+    ),
+    push_reminders: bool = Query(
+        True,
+        description="Push action items to Apple Reminders. Set false for ephemeral callers.",
+    ),
+):
     """Process multiple local files by path — for MCP and CLI use."""
     items: list[BatchItem] = []
     for p in paths:
@@ -364,8 +413,10 @@ async def batch_minutes_paths(paths: list[str]):
             meta = AudioMetadata(**meta_raw)
             result = engine.transcribe(file_path, fmt=OutputFormat.txt)
             mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
-            _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
-            await _push_reminders_hook(mins, title, meeting_type)
+            if persist:
+                _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
+            if push_reminders:
+                await _push_reminders_hook(mins, title, meeting_type)
             items.append(BatchItem(
                 filename=file_path.name, transcript=result.text, minutes=mins,
                 duration_seconds=result.duration_seconds, status="ok",
@@ -419,6 +470,14 @@ async def list_outputs():
 @app.post("/minutes/path", response_model=MinutesResult)
 async def minutes_path(
     path: str = Query(..., description="Absolute path to audio/video file"),
+    persist: bool = Query(
+        True,
+        description="Write transcript+minutes to ~/Documents/scribe-output. Set false for ephemeral callers.",
+    ),
+    push_reminders: bool = Query(
+        True,
+        description="Push action items to Apple Reminders. Set false for ephemeral callers.",
+    ),
 ):
     """Transcribe and generate minutes for a local file (used by MCP tools)."""
     file_path = Path(path)
@@ -428,8 +487,10 @@ async def minutes_path(
     meta = AudioMetadata(**meta_raw)
     result = engine.transcribe(file_path, fmt=OutputFormat.txt)
     mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
-    _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
-    await _push_reminders_hook(mins, title, meeting_type)
+    if persist:
+        _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
+    if push_reminders:
+        await _push_reminders_hook(mins, title, meeting_type)
     return MinutesResult(
         transcript=result.text,
         minutes=mins,
