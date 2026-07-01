@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import hashlib
 import logging
+import re
 import shutil
 import tempfile
+import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import FastAPI, File, Query, UploadFile
@@ -11,15 +17,49 @@ from pydantic import BaseModel as BaseSchema
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 
+from backend.audio import extract_metadata
 from backend.devonthink import save_to_devonthink
 from backend.minutes import generate_minutes
-from backend.models import BatchItem, BatchResult, HealthResponse, MinutesResult, OutputFormat, TranscribeResult
+from backend.models import AudioMetadata, BatchItem, BatchResult, HealthResponse, MinutesResult, OutputFormat, TranscribeResult
+from backend.reminders import push_action_items_if_configured
 from backend.transcriber import engine
 
 OUTPUT_DIR = Path.home() / "Documents" / "scribe-output"
+WATCH_DIR = Path.home() / "Documents" / "Scribe-Inbox"
+PROCESSED_DIR = WATCH_DIR / "processed"
+_WATCH_POLL_SECONDS = 10.0
+_FILE_STABILITY_SECONDS = 2.0
+_INBOX_EXTS = {
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".mpeg", ".mpg",
+    ".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac", ".wma",
+    ".qta",  # Apple Voice Memos drag-export (QuickTime container)
+}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _InboxState:
+    processing: bool = False
+    filename: str | None = None
+
+
+# Mutated only from the asyncio event loop (watch loop + /health), so no lock needed.
+_inbox_state = _InboxState()
+
+
+def _count_inbox_pending() -> int:
+    """Files currently waiting in the inbox, excluding the one being processed."""
+    if not WATCH_DIR.exists():
+        return 0
+    total = sum(
+        1 for f in WATCH_DIR.iterdir()
+        if f.is_file()
+        and not f.name.startswith(".")
+        and f.suffix.lower() in _INBOX_EXTS
+    )
+    return max(0, total - 1) if _inbox_state.processing else total
 
 
 @asynccontextmanager
@@ -27,7 +67,13 @@ async def lifespan(app: FastAPI):
     logger.info("Scribe backend starting — preloading model...")
     engine.load()
     logger.info("Model ready.")
-    yield
+    watch_task = asyncio.create_task(_watch_loop())
+    try:
+        yield
+    finally:
+        watch_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watch_task
 
 
 app = FastAPI(title="Scribe", version="0.1.0", lifespan=lifespan)
@@ -39,12 +85,65 @@ app.add_middleware(
 )
 
 
-def _persist_output(source_name: str, transcript: str, minutes: str = "", duration: float = 0) -> Path:
+_FS_UNSAFE = re.compile(r'[/\\:*?"<>|\x00-\x1f]')
+
+
+def _sanitize_for_filename(s: str, max_len: int = 80) -> str:
+    """Strip filesystem-unsafe chars, collapse whitespace, and truncate."""
+    cleaned = _FS_UNSAFE.sub("-", s)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = cleaned.rstrip(". ")  # trailing dots/spaces cause macOS quirks
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" -")
+    return cleaned or "untitled"
+
+
+def _source_tag(source_name: str, length: int = 6) -> str:
+    """Short, stable suffix from the source filename so {date + LLM title} collisions don't clobber files."""
+    digest = hashlib.sha1(source_name.encode("utf-8", errors="replace")).hexdigest()
+    return digest[:length]
+
+
+def _build_output_stem(
+    source_name: str,
+    title: str | None,
+    recording_date: str | None,
+) -> str:
+    """Compose filename stem: '{date} — {title_or_source_stem} [{tag}]'.
+
+    The source-derived tag is always included; two recordings with the same
+    recording date and same LLM-generated title will still end up in distinct
+    files (and the tag is stable if you re-process the same source file).
+    """
+    label = _sanitize_for_filename(title) if title else _sanitize_for_filename(Path(source_name).stem)
+    tag = _source_tag(source_name)
+    if recording_date:
+        date_part = recording_date.split(" ", 1)[0]  # "YYYY-MM-DD HH:MM" -> "YYYY-MM-DD"
+        return f"{date_part} — {label} [{tag}]"
+    return f"{label} [{tag}]"
+
+
+def _persist_output(
+    source_name: str,
+    transcript: str,
+    minutes: str = "",
+    duration: float = 0,
+    metadata: AudioMetadata | None = None,
+    meeting_type: str | None = None,
+    title: str | None = None,
+) -> Path:
     """Save output to ~/Documents/scribe-output/ for LLM access."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    stem = Path(source_name).stem
-    out_path = OUTPUT_DIR / f"{stem}-minutes.md"
-    content = f"# Scribe Output: {source_name}\n\n"
+    recording_date = metadata.recording_date if metadata else None
+    stem = _build_output_stem(source_name, title, recording_date)
+    out_path = OUTPUT_DIR / f"{stem}.md"
+    h1 = title if title else Path(source_name).stem
+    content = f"# {h1}\n\n"
+    content += f"**Source:** {source_name}\n\n"
+    if recording_date:
+        content += f"**Recorded:** {recording_date}\n\n"
+    if meeting_type:
+        content += f"**Meeting Type:** {meeting_type}\n\n"
     content += f"**Duration:** {int(duration // 60)}m {int(duration % 60)}s\n\n"
     if minutes:
         content += f"## Minutes\n\n{minutes}\n\n---\n\n"
@@ -66,12 +165,95 @@ def _save_upload(upload: UploadFile) -> Path:
     return Path(tmp.name)
 
 
+async def _is_file_stable(path: Path) -> bool:
+    """Return True if the file size is nonzero and unchanged across a short delay."""
+    try:
+        size1 = path.stat().st_size
+    except FileNotFoundError:
+        return False
+    await asyncio.sleep(_FILE_STABILITY_SECONDS)
+    try:
+        return path.stat().st_size == size1 and size1 > 0
+    except FileNotFoundError:
+        return False
+
+
+async def _push_reminders_hook(minutes: str, title: str | None, meeting_type: str | None) -> None:
+    """Fire-and-forget reminder push. Swallows errors so the main flow isn't affected."""
+    if not minutes:
+        return
+    try:
+        await asyncio.to_thread(push_action_items_if_configured, minutes, title, meeting_type)
+    except Exception:
+        logger.exception("Reminder push hook failed")
+
+
+async def _process_inbox_file(path: Path) -> None:
+    meta_raw = extract_metadata(path)
+    meta = AudioMetadata(**meta_raw)
+    result = await asyncio.to_thread(engine.transcribe, path, fmt=OutputFormat.txt)
+    mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
+    _persist_output(
+        path.name, result.text, mins, result.duration_seconds,
+        metadata=meta, meeting_type=meeting_type, title=title,
+    )
+    await _push_reminders_hook(mins, title, meeting_type)
+
+
+async def _watch_loop() -> None:
+    """Poll WATCH_DIR for new audio/video files and process them sequentially."""
+    WATCH_DIR.mkdir(parents=True, exist_ok=True)
+    PROCESSED_DIR.mkdir(exist_ok=True)
+    logger.info("Inbox watcher active: %s", WATCH_DIR)
+    # Process everything already in the inbox on startup. The normal success path
+    # moves files to processed/, so any file still here means it wasn't handled yet
+    # (crash mid-flight, newly-supported extension, or just a pending drop).
+    seen: set[Path] = set()
+    while True:
+        try:
+            await asyncio.sleep(_WATCH_POLL_SECONDS)
+            for f in sorted(WATCH_DIR.iterdir(), key=lambda p: p.stat().st_mtime if p.exists() else 0):
+                if not f.is_file() or f.name.startswith("."):
+                    continue
+                if f.suffix.lower() not in _INBOX_EXTS:
+                    continue
+                resolved = f.resolve()
+                if resolved in seen:
+                    continue
+                if not await _is_file_stable(f):
+                    continue
+                seen.add(resolved)
+                logger.info("Auto-processing inbox file: %s", f.name)
+                _inbox_state.processing = True
+                _inbox_state.filename = f.name
+                try:
+                    await _process_inbox_file(f)
+                    dest = PROCESSED_DIR / f.name
+                    if dest.exists():
+                        dest = PROCESSED_DIR / f"{f.stem}-{int(time.time())}{f.suffix}"
+                    f.rename(dest)
+                    logger.info("Inbox file archived → %s", dest.name)
+                except Exception:
+                    logger.exception("Inbox processing failed: %s", f.name)
+                finally:
+                    _inbox_state.processing = False
+                    _inbox_state.filename = None
+        except asyncio.CancelledError:
+            logger.info("Inbox watcher stopped.")
+            raise
+        except Exception:
+            logger.exception("Inbox watch loop iteration failed")
+
+
 @app.get("/health", response_model=HealthResponse)
 async def health():
     return HealthResponse(
         status="ok",
         model_loaded=engine.loaded,
         model_name=engine.model_name if engine.loaded else None,
+        inbox_processing=_inbox_state.processing,
+        inbox_filename=_inbox_state.filename,
+        inbox_pending=_count_inbox_pending(),
     )
 
 
@@ -79,11 +261,23 @@ async def health():
 async def transcribe(
     file: UploadFile = File(...),
     format: OutputFormat = Query(OutputFormat.txt),
+    persist: bool = Query(
+        True,
+        description=(
+            "Write the transcript to ~/Documents/scribe-output. Set false for "
+            "ephemeral callers (e.g. AAPM) that store their own copy and want no "
+            "second copy on disk."
+        ),
+    ),
 ):
     tmp_path = _save_upload(file)
     try:
+        meta_raw = extract_metadata(tmp_path)
+        meta = AudioMetadata(**meta_raw)
         result = engine.transcribe(tmp_path, fmt=format)
-        _persist_output(file.filename or "untitled", result.text, duration=result.duration_seconds)
+        result.metadata = meta
+        if persist:
+            _persist_output(file.filename or "untitled", result.text, duration=result.duration_seconds, metadata=meta)
         return result
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -98,39 +292,86 @@ async def transcribe_path(
     file_path = Path(path)
     if not file_path.exists():
         return PlainTextResponse(f"File not found: {path}", status_code=404)
-    return engine.transcribe(file_path, fmt=format)
+    meta_raw = extract_metadata(file_path)
+    meta = AudioMetadata(**meta_raw)
+    result = engine.transcribe(file_path, fmt=format)
+    result.metadata = meta
+    return result
 
 
 @app.post("/minutes", response_model=MinutesResult)
-async def minutes(file: UploadFile = File(...)):
+async def minutes(
+    file: UploadFile = File(...),
+    persist: bool = Query(
+        True,
+        description=(
+            "Write transcript+minutes to ~/Documents/scribe-output. Set false for "
+            "ephemeral callers (e.g. AAPM) that store their own encrypted copy."
+        ),
+    ),
+    push_reminders: bool = Query(
+        True,
+        description=(
+            "Push action items to Apple Reminders (when SCRIBE_REMINDERS_LIST is "
+            "set). Set false for ephemeral callers."
+        ),
+    ),
+):
     tmp_path = _save_upload(file)
     try:
+        meta_raw = extract_metadata(tmp_path)
+        meta = AudioMetadata(**meta_raw)
         result = engine.transcribe(tmp_path, fmt=OutputFormat.txt)
-        mins = await generate_minutes(result.text)
-        _persist_output(file.filename or "untitled", result.text, mins, result.duration_seconds)
+        mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
+        if persist:
+            _persist_output(
+                file.filename or "untitled", result.text, mins,
+                result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title,
+            )
+        if push_reminders:
+            await _push_reminders_hook(mins, title, meeting_type)
         return MinutesResult(
             transcript=result.text,
             minutes=mins,
             duration_seconds=result.duration_seconds,
+            metadata=meta,
+            meeting_type=meeting_type,
+            title=title,
         )
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
 @app.post("/batch/minutes", response_model=BatchResult)
-async def batch_minutes(files: list[UploadFile] = File(...)):
+async def batch_minutes(
+    files: list[UploadFile] = File(...),
+    persist: bool = Query(
+        True,
+        description="Write each result to ~/Documents/scribe-output. Set false for ephemeral callers.",
+    ),
+    push_reminders: bool = Query(
+        True,
+        description="Push action items to Apple Reminders. Set false for ephemeral callers.",
+    ),
+):
     """Process multiple files sequentially — transcribe + generate minutes for each."""
     items: list[BatchItem] = []
     for upload in files:
         tmp_path = _save_upload(upload)
         fname = upload.filename or "untitled"
         try:
+            meta_raw = extract_metadata(tmp_path)
+            meta = AudioMetadata(**meta_raw)
             result = engine.transcribe(tmp_path, fmt=OutputFormat.txt)
-            mins = await generate_minutes(result.text)
-            _persist_output(fname, result.text, mins, result.duration_seconds)
+            mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
+            if persist:
+                _persist_output(fname, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
+            if push_reminders:
+                await _push_reminders_hook(mins, title, meeting_type)
             items.append(BatchItem(
                 filename=fname, transcript=result.text, minutes=mins,
                 duration_seconds=result.duration_seconds, status="ok",
+                metadata=meta, meeting_type=meeting_type, title=title,
             ))
         except Exception as e:
             logger.exception("Batch item failed: %s", fname)
@@ -146,7 +387,17 @@ async def batch_minutes(files: list[UploadFile] = File(...)):
 
 
 @app.post("/batch/minutes/paths", response_model=BatchResult)
-async def batch_minutes_paths(paths: list[str]):
+async def batch_minutes_paths(
+    paths: list[str],
+    persist: bool = Query(
+        True,
+        description="Write each result to ~/Documents/scribe-output. Set false for ephemeral callers.",
+    ),
+    push_reminders: bool = Query(
+        True,
+        description="Push action items to Apple Reminders. Set false for ephemeral callers.",
+    ),
+):
     """Process multiple local files by path — for MCP and CLI use."""
     items: list[BatchItem] = []
     for p in paths:
@@ -158,12 +409,18 @@ async def batch_minutes_paths(paths: list[str]):
             ))
             continue
         try:
+            meta_raw = extract_metadata(file_path)
+            meta = AudioMetadata(**meta_raw)
             result = engine.transcribe(file_path, fmt=OutputFormat.txt)
-            mins = await generate_minutes(result.text)
-            _persist_output(file_path.name, result.text, mins, result.duration_seconds)
+            mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
+            if persist:
+                _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
+            if push_reminders:
+                await _push_reminders_hook(mins, title, meeting_type)
             items.append(BatchItem(
                 filename=file_path.name, transcript=result.text, minutes=mins,
                 duration_seconds=result.duration_seconds, status="ok",
+                metadata=meta, meeting_type=meeting_type, title=title,
             ))
         except Exception as e:
             logger.exception("Batch item failed: %s", file_path.name)
@@ -180,12 +437,13 @@ class DevonThinkExport(BaseSchema):
     title: str
     content: str
     tags: list[str] | None = None
+    recording_date: str | None = None
 
 
 @app.post("/export/devonthink")
 async def export_to_devonthink_endpoint(body: DevonThinkExport):
     """Save content to DEVONthink Meeting Minutes group (macOS only)."""
-    ok = save_to_devonthink(body.title, body.content, tags=body.tags)
+    ok = save_to_devonthink(body.title, body.content, tags=body.tags, recording_date=body.recording_date)
     if ok:
         return {"status": "saved", "title": body.title}
     return PlainTextResponse("DEVONthink save failed — check backend logs", status_code=500)
@@ -212,18 +470,34 @@ async def list_outputs():
 @app.post("/minutes/path", response_model=MinutesResult)
 async def minutes_path(
     path: str = Query(..., description="Absolute path to audio/video file"),
+    persist: bool = Query(
+        True,
+        description="Write transcript+minutes to ~/Documents/scribe-output. Set false for ephemeral callers.",
+    ),
+    push_reminders: bool = Query(
+        True,
+        description="Push action items to Apple Reminders. Set false for ephemeral callers.",
+    ),
 ):
     """Transcribe and generate minutes for a local file (used by MCP tools)."""
     file_path = Path(path)
     if not file_path.exists():
         return PlainTextResponse(f"File not found: {path}", status_code=404)
+    meta_raw = extract_metadata(file_path)
+    meta = AudioMetadata(**meta_raw)
     result = engine.transcribe(file_path, fmt=OutputFormat.txt)
-    mins = await generate_minutes(result.text)
-    _persist_output(file_path.name, result.text, mins, result.duration_seconds)
+    mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
+    if persist:
+        _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
+    if push_reminders:
+        await _push_reminders_hook(mins, title, meeting_type)
     return MinutesResult(
         transcript=result.text,
         minutes=mins,
         duration_seconds=result.duration_seconds,
+        metadata=meta,
+        meeting_type=meeting_type,
+        title=title,
     )
 
 
@@ -302,18 +576,38 @@ async def mcp_handler(request: dict):
             file_path = Path(args["path"])
             if not file_path.exists():
                 return _mcp_error(req_id, f"File not found: {args['path']}")
+            meta_raw = extract_metadata(file_path)
             fmt = OutputFormat(args.get("format", "txt"))
             result = engine.transcribe(file_path, fmt=fmt)
-            return _mcp_result(req_id, result.formatted_output)
+            header = ""
+            if meta_raw.get("recording_date"):
+                header += f"**Recorded:** {meta_raw['recording_date']}\n"
+            if meta_raw.get("title"):
+                header += f"**Title:** {meta_raw['title']}\n"
+            if header:
+                header += "\n"
+            return _mcp_result(req_id, f"{header}{result.formatted_output}")
 
         if tool_name == "generate_minutes":
             file_path = Path(args["path"])
             if not file_path.exists():
                 return _mcp_error(req_id, f"File not found: {args['path']}")
+            meta_raw = extract_metadata(file_path)
+            meta = AudioMetadata(**meta_raw)
             result = engine.transcribe(file_path, fmt=OutputFormat.txt)
-            mins = await generate_minutes(result.text)
-            _persist_output(file_path.name, result.text, mins, result.duration_seconds)
-            return _mcp_result(req_id, f"# Transcript\n\n{result.text}\n\n---\n\n# Minutes\n\n{mins}")
+            mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
+            _persist_output(file_path.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
+            await _push_reminders_hook(mins, title, meeting_type)
+            header = ""
+            if title:
+                header += f"**Title:** {title}\n"
+            if meta.recording_date:
+                header += f"**Recorded:** {meta.recording_date}\n"
+            if meeting_type:
+                header += f"**Meeting Type:** {meeting_type}\n"
+            if header:
+                header += "\n"
+            return _mcp_result(req_id, f"{header}# Transcript\n\n{result.text}\n\n---\n\n# Minutes\n\n{mins}")
 
         if tool_name == "batch_minutes":
             paths = args.get("paths", [])
@@ -324,10 +618,18 @@ async def mcp_handler(request: dict):
                     results.append(f"## {fp.name}\n\nError: File not found")
                     continue
                 try:
+                    meta_raw = extract_metadata(fp)
+                    meta = AudioMetadata(**meta_raw)
                     result = engine.transcribe(fp, fmt=OutputFormat.txt)
-                    mins = await generate_minutes(result.text)
-                    _persist_output(fp.name, result.text, mins, result.duration_seconds)
-                    results.append(f"## {fp.name}\n\n{mins}")
+                    mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
+                    _persist_output(fp.name, result.text, mins, result.duration_seconds, metadata=meta, meeting_type=meeting_type, title=title)
+                    await _push_reminders_hook(mins, title, meeting_type)
+                    header = f"## {title or fp.name}"
+                    if meta.recording_date:
+                        header += f" — {meta.recording_date}"
+                    if meeting_type:
+                        header += f" [{meeting_type}]"
+                    results.append(f"{header}\n\n{mins}")
                 except Exception as e:
                     results.append(f"## {fp.name}\n\nError: {e}")
             return _mcp_result(req_id, "\n\n---\n\n".join(results))

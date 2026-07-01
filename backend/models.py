@@ -20,18 +20,28 @@ class Sentence(BaseModel):
     confidence: float
 
 
+class AudioMetadata(BaseModel):
+    recording_date: Optional[str] = None
+    title: Optional[str] = None
+    artist: Optional[str] = None
+
+
 class TranscribeResult(BaseModel):
     text: str
     sentences: list[Sentence]
     duration_seconds: float
     format: OutputFormat
     formatted_output: str
+    metadata: Optional[AudioMetadata] = None
 
 
 class MinutesResult(BaseModel):
     transcript: str
     minutes: str
     duration_seconds: float
+    metadata: Optional[AudioMetadata] = None
+    meeting_type: Optional[str] = None
+    title: Optional[str] = None
 
 
 class BatchItem(BaseModel):
@@ -41,6 +51,9 @@ class BatchItem(BaseModel):
     duration_seconds: float
     status: str  # "ok" or "error"
     error: Optional[str] = None
+    metadata: Optional[AudioMetadata] = None
+    meeting_type: Optional[str] = None
+    title: Optional[str] = None
 
 
 class BatchResult(BaseModel):
@@ -54,3 +67,6 @@ class HealthResponse(BaseModel):
     status: str
     model_loaded: bool
     model_name: Optional[str] = None
+    inbox_processing: bool = False
+    inbox_filename: Optional[str] = None
+    inbox_pending: int = 0

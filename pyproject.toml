@@ -23,6 +23,11 @@ dependencies = [
     "python-multipart>=0.0.18",
 ]
 
+[project.optional-dependencies]
+# Install with `pip install scribe-minutes[roster]` to enable SCRIBE_ROSTER_DB_URL-backed
+# name/role/rotation correction in minutes. Queries a Postgres "people" + "rotation_templates" schema.
+roster = ["asyncpg>=0.30.0"]
+
 [project.urls]
 Homepage = "https://github.com/Euda1mon1a/scribe"
 Repository = "https://github.com/Euda1mon1a/scribe"

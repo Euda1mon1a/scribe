@@ -17,18 +17,25 @@ def save_to_devonthink(
     content: str,
     tags: list[str] | None = None,
     group_uuid: str = "",
+    recording_date: str | None = None,
 ) -> bool:
     """Save markdown content to DEVONthink via AppleScript. Returns True on success.
 
     Set SCRIBE_DEVONTHINK_GROUP env var to your target group UUID,
     or pass group_uuid directly. If neither is set, saves to the global inbox.
+
+    If recording_date is provided (format "YYYY-MM-DD" or "YYYY-MM-DD HH:MM"),
+    it's used in the record name. Otherwise today's date is used.
     """
     uuid = group_uuid or DEFAULT_GROUP_UUID
     if tags is None:
         tags = ["minutes", "scribe"]
 
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    record_name = f"{title} — {date_str}"
+    if recording_date:
+        date_str = recording_date.split(" ", 1)[0]
+    else:
+        date_str = datetime.now().strftime("%Y-%m-%d")
+    record_name = f"{date_str} — {title}"
 
     # Escape content for AppleScript
     escaped_content = content.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")

@@ -35,6 +35,27 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLSchemes:
               - scribe
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Audio file
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.audio
+              - public.mpeg-4-audio
+              - com.apple.m4a-audio
+              - public.mp3
+              - com.microsoft.waveform-audio
+              - org.xiph.flac
+              - public.aac-audio
+          - CFBundleTypeName: Video file
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.audiovisual-content
+              - public.movie
+              - public.mpeg-4
+              - com.apple.quicktime-movie
+              - public.avi
     entitlements:
       path: Scribe/Scribe.entitlements
     settings:

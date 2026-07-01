@@ -18,7 +18,10 @@ struct MacContentView: View {
             }
         }
         .frame(minWidth: 700, minHeight: 500)
-        .task { await vm.checkBackend() }
+        .task {
+            vm.startInboxWatcher()
+            vm.startHealthPolling()
+        }
         .sheet(isPresented: $showingRecorder) {
             MacRecorderSheet(vm: vm)
         }
@@ -33,7 +36,13 @@ struct MacContentView: View {
             VStack(spacing: 12) {
                 Image(systemName: "waveform.badge.mic")
                     .font(.system(size: 48))
-                    .foregroundStyle(vm.isDragging ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(dropIconColor)
+                    .symbolEffect(.bounce, value: vm.inboxArrivalTick)
+                    .symbolEffect(
+                        .variableColor.iterative.reversing,
+                        options: .repeating,
+                        isActive: vm.inboxProcessing
+                    )
 
                 Text("Drop audio or video file here")
                     .font(.title2)
@@ -47,6 +56,12 @@ struct MacContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            inboxStatusChip
+                .padding(.top, 12)
+                .animation(.easeInOut(duration: 0.25), value: vm.inboxProcessing)
+                .animation(.easeInOut(duration: 0.25), value: vm.inboxArrival)
+                .animation(.easeInOut(duration: 0.25), value: vm.inboxPending)
 
             Picker(selection: $vm.mode) {
                 ForEach(ProcessingMode.allCases, id: \.self) { m in
@@ -107,9 +122,56 @@ struct MacContentView: View {
                 )
                 .padding(20)
         )
-        .onDrop(of: [.fileURL], isTargeted: $vm.isDragging) { providers in
+        .onDrop(of: Self.droppableTypes, isTargeted: $vm.isDragging) { providers in
             handleDrop(providers)
         }
+    }
+
+    // MARK: - Inbox Status
+
+    private var dropIconColor: Color {
+        if vm.isDragging { return .accentColor }
+        if vm.inboxProcessing { return .accentColor }
+        if vm.inboxArrival != nil { return .accentColor }
+        return .secondary
+    }
+
+    @ViewBuilder
+    private var inboxStatusChip: some View {
+        if vm.inboxProcessing, let name = vm.inboxProcessingFile {
+            inboxChip(
+                "Processing \(truncatedInboxName(name))",
+                systemImage: "waveform"
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let arrived = vm.inboxArrival {
+            inboxChip(
+                "New: \(truncatedInboxName(arrived))",
+                systemImage: "tray.and.arrow.down.fill"
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if vm.inboxPending > 0 {
+            inboxChip(
+                "\(vm.inboxPending) waiting in inbox",
+                systemImage: "tray.full",
+                muted: true
+            )
+            .transition(.opacity)
+        }
+    }
+
+    private func inboxChip(_ text: String, systemImage: String, muted: Bool = false) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.caption)
+            .foregroundStyle(muted ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .glassEffect(in: .capsule)
+    }
+
+    private func truncatedInboxName(_ name: String) -> String {
+        guard name.count > 32 else { return name }
+        return String(name.prefix(29)) + "..."
     }
 
     // MARK: - Recent List
@@ -375,33 +437,85 @@ struct MacContentView: View {
 
     // MARK: - Logic
 
-    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        // Collect all dropped file URLs
-        var urls: [URL] = []
-        let group = DispatchGroup()
+    // Broad list so Voice Memos, Mail, Photos, Finder, etc. all get past SwiftUI's type filter.
+    // The handler sorts out what's actually usable.
+    static let droppableTypes: [UTType] = [
+        .fileURL, .audio, .movie, .audiovisualContent,
+        .mpeg4Audio, .mpeg4Movie, .mp3, .wav, .aiff,
+        .item,
+    ]
 
-        for provider in providers {
-            group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+    // Type identifiers we try, in priority order, when materializing a dropped item.
+    private static let preferredLoadTypes: [String] = [
+        UTType.fileURL.identifier,
+        UTType.audio.identifier,
+        UTType.movie.identifier,
+        UTType.audiovisualContent.identifier,
+        UTType.mpeg4Audio.identifier,
+        UTType.mp3.identifier,
+        UTType.wav.identifier,
+        UTType.mpeg4Movie.identifier,
+    ]
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+
+        let dropDest = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("scribe-drop-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dropDest, withIntermediateDirectories: true)
+
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await Self.loadFile(from: provider, into: dropDest) {
                     urls.append(url)
                 }
-                group.leave()
             }
-        }
-
-        group.notify(queue: .main) {
             if urls.count == 1 {
-                Task { @MainActor in
-                    await vm.processFile(urls[0])
-                }
+                await vm.processFile(urls[0])
             } else if urls.count > 1 {
-                Task { @MainActor in
-                    await vm.processBatch(urls)
-                }
+                await vm.processBatch(urls)
+            } else {
+                try? FileManager.default.removeItem(at: dropDest)
             }
         }
         return true
+    }
+
+    private static func loadFile(from provider: NSItemProvider, into dest: URL) async -> URL? {
+        // Pick the most specific type identifier the provider advertises.
+        let typeId = preferredLoadTypes.first(where: { provider.hasItemConformingToTypeIdentifier($0) })
+            ?? provider.registeredTypeIdentifiers.first
+        guard let typeId else { return nil }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+            // loadFileRepresentation materializes file promises into a temp file. The URL is
+            // only valid inside this closure — we must copy it to a location we own before returning.
+            provider.loadFileRepresentation(forTypeIdentifier: typeId) { tempURL, _ in
+                guard let tempURL else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let name = tempURL.lastPathComponent.isEmpty
+                    ? "drop-\(UUID().uuidString).m4a"
+                    : tempURL.lastPathComponent
+                var stable = dest.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: stable.path) {
+                    let stem = stable.deletingPathExtension().lastPathComponent
+                    let ext = stable.pathExtension
+                    let suffix = UUID().uuidString.prefix(8)
+                    stable = dest.appendingPathComponent("\(stem)-\(suffix).\(ext)")
+                }
+                do {
+                    try FileManager.default.copyItem(at: tempURL, to: stable)
+                    continuation.resume(returning: stable)
+                } catch {
+                    NSLog("Scribe drop: copy failed from %@ to %@: %@",
+                          tempURL.path, stable.path, error.localizedDescription)
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
     }
 
     private func openFile() {
