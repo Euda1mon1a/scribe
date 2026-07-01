@@ -101,13 +101,14 @@ async def _query_rag(query: str) -> str:
 
 MINUTES_PROMPT = """You are an expert meeting-minutes writer for a Family Medicine residency program (Tripler Army Medical Center). Produce detailed, structured meeting minutes in Markdown from the transcript below.
 
-{metadata_context}{rag_context}Required sections, in order:
+{metadata_context}{attendee_context}{rag_context}Required sections, in order:
 - **Date / Location** (use the recording date provided if available; infer location from context)
 - **Meeting Type** (classify as one of: CCC, PEC, APE, Faculty Meeting, Didactics, Board Review, M&M, Journal Club, Grand Rounds, Huddle, Admin, Other)
 - **Attendees** — Group as Faculty / Residents (by PGY level). Rules:
-  - For **program-wide governance meetings** (APE, CCC, PEC, Faculty Meeting): attendance is assumed program-wide. List ALL faculty + residents from the roster above. If the transcript explicitly calls someone out as absent (e.g., "Dr. X is on night float", "Dr. Y is TDY"), still list them but append "— absent (reason)". Add an "Others present" subsection with `[PLACEHOLDER: Others present — program coordinator, guests, observers]` so the user knows to fill in non-roster attendees by hand.
-  - For **smaller meetings** (Huddle, Admin, 1-on-1, Didactics): list only people the transcript names (who spoke or was addressed).
-  - Always use the roster spellings and roles (don't invent).
+  - If a **confirmed attendee list** is provided above, use EXACTLY that list as the Attendees section — these are the people actually in the room. Correct spellings/roles using the roster, but do NOT add roster members who aren't on the confirmed list. (People come and go; this list is the roll call at the time minutes were generated.)
+  - Otherwise, for **program-wide governance meetings** (APE, CCC, PEC, Faculty Meeting) with no confirmed list: attendance is assumed program-wide — list ALL faculty + residents from the roster above; if the transcript calls someone out as absent (e.g., "Dr. X is on night float", "Dr. Y is TDY") still list them but append "— absent (reason)". Add an "Others present" subsection with `[PLACEHOLDER: Others present — program coordinator, guests, observers]`.
+  - For **smaller meetings** (Huddle, Admin, 1-on-1, Didactics) with no confirmed list: list only people the transcript names (who spoke or was addressed).
+  - Always use the roster spellings and roles (don't invent). The roster is for spelling/role correction and for people **mentioned** in discussion — when a confirmed attendee list is provided it is NOT the attendee list.
 - **Summary** (3-5 sentences — what was discussed, what was decided, what's next)
 - **Agenda Items** — For each topic/proposal:
   - **Presenter:** Name the specific person who presented, inferred from transcript cues ("I'd like to present...", "Dr. X's proposal", "presented by..."). If unclear, say "unclear".
@@ -154,7 +155,7 @@ def _parse_meta(content: str) -> tuple[str | None, str | None, str]:
     return meeting_type, title, remainder
 
 
-async def generate_minutes(transcript: str, metadata: dict[str, str | None] | None = None) -> tuple[str, str | None, str | None]:
+async def generate_minutes(transcript: str, metadata: dict[str, str | None] | None = None, attendees: list[str] | None = None) -> tuple[str, str | None, str | None]:
     if not _ensure_tunnel():
         return "*(Minutes generation unavailable — cannot reach LLM)*\n\nRaw transcript attached above.", None, None
 
@@ -195,10 +196,23 @@ async def generate_minutes(transcript: str, metadata: dict[str, str | None] | No
         if parts:
             metadata_context = f"**Recording metadata:** {'; '.join(parts)}\n\n"
 
+    # Confirmed attendees from the caller's roll call. Scopes the Attendees section
+    # to who was actually present; the roster stays available for people *mentioned*.
+    attendee_context = ""
+    if attendees:
+        names = "\n".join(f"- {name}" for name in attendees if name and name.strip())
+        if names:
+            attendee_context = (
+                "**Confirmed attendees (from the meeting roll call — this IS the "
+                "authoritative attendance; do NOT add anyone else to the Attendees "
+                "section):**\n" + names + "\n\n"
+            )
+
     prompt = MINUTES_PROMPT.format(
         transcript=transcript,
         rag_context=rag_context,
         metadata_context=metadata_context,
+        attendee_context=attendee_context,
     )
 
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:

@@ -316,13 +316,23 @@ async def minutes(
             "set). Set false for ephemeral callers."
         ),
     ),
+    attendees: list[str] = Query(
+        default=[],
+        description=(
+            "Confirmed roll-call attendee names. When provided, the Attendees "
+            "section is scoped to exactly these people (the roster is still used "
+            "for spellings/roles and for people mentioned in discussion)."
+        ),
+    ),
 ):
     tmp_path = _save_upload(file)
     try:
         meta_raw = extract_metadata(tmp_path)
         meta = AudioMetadata(**meta_raw)
         result = engine.transcribe(tmp_path, fmt=OutputFormat.txt)
-        mins, meeting_type, title = await generate_minutes(result.text, metadata=meta_raw)
+        mins, meeting_type, title = await generate_minutes(
+            result.text, metadata=meta_raw, attendees=attendees or None
+        )
         if persist:
             _persist_output(
                 file.filename or "untitled", result.text, mins,
