@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 from datetime import datetime
 
@@ -10,6 +11,28 @@ logger = logging.getLogger(__name__)
 
 # Target group UUID in DEVONthink (set via env or pass per-call)
 DEFAULT_GROUP_UUID = os.environ.get("SCRIBE_DEVONTHINK_GROUP", "")
+
+
+# Fixed AppleScript: argv is (name, content, group UUID or "", tag, tag, ...).
+_SAVE_SCRIPT = """
+on run argv
+    set recName to item 1 of argv
+    set recContent to item 2 of argv
+    set groupUUID to item 3 of argv
+    set tagList to {}
+    if (count of argv) > 3 then set tagList to items 4 thru -1 of argv
+    tell application "DEVONthink"
+        if groupUUID is "" then
+            set theGroup to incoming group of database 1
+        else
+            set theGroup to get record with uuid groupUUID
+        end if
+        set theRecord to create record with {name:recName, type:markdown, plain text:recContent} in theGroup
+        set tags of theRecord to tagList
+        return uuid of theRecord
+    end tell
+end run
+"""
 
 
 def save_to_devonthink(
@@ -31,38 +54,20 @@ def save_to_devonthink(
     if tags is None:
         tags = ["minutes", "scribe"]
 
-    if recording_date:
-        date_str = recording_date.split(" ", 1)[0]
-    else:
+    date_str = recording_date.split(" ", 1)[0] if recording_date else ""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
         date_str = datetime.now().strftime("%Y-%m-%d")
     record_name = f"{date_str} — {title}"
 
-    # Escape content for AppleScript
-    escaped_content = content.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    escaped_name = record_name.replace('"', '\\"')
-    tag_list = ", ".join(f'"{t}"' for t in tags)
-
-    if uuid:
-        script = f'''
-        tell application "DEVONthink"
-            set theGroup to get record with uuid "{uuid}"
-            set theRecord to create record with {{name:"{escaped_name}", type:markdown, plain text:"{escaped_content}"}} in theGroup
-            set tags of theRecord to {{{tag_list}}}
-            return uuid of theRecord
-        end tell
-        '''
-    else:
-        script = f'''
-        tell application "DEVONthink"
-            set theRecord to create record with {{name:"{escaped_name}", type:markdown, plain text:"{escaped_content}"}} in incoming group of database 1
-            set tags of theRecord to {{{tag_list}}}
-            return uuid of theRecord
-        end tell
-        '''
+    # Every caller value travels to osascript as an argument, never as
+    # AppleScript source, so no title, content, UUID or tag can change the
+    # script. (Hand escaping missed backslashes in the record name.) "--" ends
+    # osascript's option parsing, so a value starting with "-" stays an argument.
+    argv = [record_name, content, uuid, *tags]
 
     try:
         result = subprocess.run(
-            ["osascript", "-e", script],
+            ["osascript", "-e", _SAVE_SCRIPT, "--", *argv],
             capture_output=True, text=True, timeout=10,
         )
         if result.returncode == 0:

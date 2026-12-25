@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -15,7 +16,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Query, UploadFile
 from pydantic import BaseModel as BaseSchema
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from backend.audio import extract_metadata
 from backend.devonthink import save_to_devonthink
@@ -77,12 +78,47 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Scribe", version="0.1.0", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+# Scribe serves meeting transcripts on a loopback port, and any web page open in
+# a browser on this machine can send requests there. Two guards apply:
+# - A request whose Origin is not listed in SCRIBE_CORS_ORIGINS is refused before
+#   it runs. Browsers send Origin on every cross-site POST, including "simple"
+#   ones that skip the CORS preflight. Native clients (the apps, MCP, curl) do
+#   not send it, so they are unaffected.
+# - A request whose Host is not this machine, or listed in SCRIBE_ALLOWED_HOSTS,
+#   is refused. This stops DNS rebinding.
+_CORS_ORIGINS = [o.strip() for o in os.environ.get("SCRIBE_CORS_ORIGINS", "").split(",") if o.strip()]
+if _CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_CORS_ORIGINS,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+def _hostname(host_header: str) -> str:
+    """Host header without its port: "127.0.0.1:8890" -> "127.0.0.1", "[::1]:8890" -> "[::1]"."""
+    h = host_header.strip().lower()
+    if h.startswith("["):
+        return h.split("]", 1)[0] + "]"
+    return h.rsplit(":", 1)[0] if ":" in h else h
+
+
+def _allowed_hosts() -> set[str]:
+    extra = {h.strip().lower() for h in os.environ.get("SCRIBE_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    return {"127.0.0.1", "localhost", "[::1]"} | extra
+
+
+@app.middleware("http")
+async def _origin_and_host_guard(request, call_next):
+    origin = request.headers.get("origin")
+    if origin and origin not in _CORS_ORIGINS:
+        return JSONResponse(status_code=403, content={"error": "origin_not_allowed", "origin": origin})
+    hostname = _hostname(request.headers.get("host") or "")
+    if hostname not in _allowed_hosts():
+        return JSONResponse(status_code=403, content={"error": "host_not_allowed", "host": hostname})
+    return await call_next(request)
 
 
 _FS_UNSAFE = re.compile(r'[/\\:*?"<>|\x00-\x1f]')
