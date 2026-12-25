@@ -12,6 +12,8 @@ Drop an audio or video file into the app, get a transcript and structured meetin
 
 ## Install
 
+> **Security:** version 0.1.0, including the copy on PyPI, lets websites you visit reach the local service. If you have it, stop it and install from this repository, as below.
+
 **Requirements:** macOS 15+ on Apple Silicon, Python 3.12+, ffmpeg.
 
 ```bash
@@ -19,8 +21,8 @@ Drop an audio or video file into the app, get a transcript and structured meetin
 brew install ffmpeg
 
 # Install the backend
-pip install scribe-minutes
-# or: uv pip install scribe-minutes
+pip install "git+https://github.com/Euda1mon1a/scribe.git"
+# or: uv pip install "git+https://github.com/Euda1mon1a/scribe.git"
 
 # Start it
 scribe
@@ -60,7 +62,7 @@ The repo includes an iOS target with recording, file import, and a share extensi
 2. Update the bundle ID prefix (`bundleIdPrefix`) if needed
 3. Build the `Scribe_iOS` scheme in Xcode
 
-The iOS app points to `localhost:8890` by default — set the `scribeBackendURL` UserDefaults key to your server's IP if the backend runs on a different machine.
+The iOS app points to `localhost:8890` by default — set the `scribeBackendURL` UserDefaults key to your server's IP if the backend runs on a different machine, and add that IP or name to `SCRIBE_ALLOWED_HOSTS` on the server.
 
 ## Configuration
 
@@ -80,6 +82,8 @@ All configuration is via environment variables. None are required — the backen
 | `SCRIBE_DEVONTHINK_GROUP` | *(empty)* | DEVONthink group UUID for export (saves to inbox if unset) |
 | `SCRIBE_REMINDERS_LIST` | *(empty)* | Apple Reminders list name. If set, action items from every meeting are auto-pushed to this list. |
 | `SCRIBE_ROSTER_DB_URL` | *(empty)* | Postgres URL for a `people` + `rotation_templates` roster (AAPM schema). Enables name/role and rotation-code correction in minutes. |
+| `SCRIBE_ALLOWED_HOSTS` | *(empty)* | Extra host names or IPs, comma-separated, that clients may use to reach the backend. Only `127.0.0.1`, `localhost` and `[::1]` work by default. |
+| `SCRIBE_CORS_ORIGINS` | *(empty)* | Web origins, comma-separated, allowed to call the backend from a browser (e.g. `http://localhost:3000`). Every other website is refused. |
 | `SCRIBE_ROSTER_TTL_SECONDS` | `3600` | How long to cache the roster lookup before re-querying. |
 
 ### Example setups
@@ -205,7 +209,7 @@ The server implements MCP 2024-11-05 over HTTP POST. Point any MCP-compatible cl
 
 If you're using an AI assistant to get this running, here's what to tell it:
 
-> Install and start the Scribe backend: `pip install scribe-minutes && scribe`. Then add an MCP server called "scribe" pointing at `http://127.0.0.1:8890/mcp`. If I want meeting minutes, I also need a local LLM — install Ollama, pull a model like `qwen2.5:32b`, and set `SCRIBE_LLM_URL=http://127.0.0.1:11434/v1/chat/completions` before starting scribe.
+> Install and start the Scribe backend: `pip install "git+https://github.com/Euda1mon1a/scribe.git" && scribe`. Then add an MCP server called "scribe" pointing at `http://127.0.0.1:8890/mcp`. If I want meeting minutes, I also need a local LLM — install Ollama, pull a model like `qwen2.5:32b`, and set `SCRIBE_LLM_URL=http://127.0.0.1:11434/v1/chat/completions` before starting scribe.
 
 That's the whole setup. Your AI assistant can handle the rest — it'll have access to the transcribe and minutes tools once the MCP server is configured.
 

@@ -28,3 +28,6 @@ scribe-output/
 
 # Environment
 .env
+
+# Local tool caches
+.wrangler/
