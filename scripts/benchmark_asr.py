@@ -205,7 +205,7 @@ print(f"  {'Total pipeline':<25} {t_infer_p + t_med_p:>14.1f}s {t_infer_c + t_me
 print(f"  {'Words (corrected)':<25} {len(parakeet_corrected.split()):>15} {len(cohere_corrected.split()):>18}")
 
 # Save outputs for manual comparison
-out_dir = Path("/Users/aaronmontgomery/Documents/scribe-output/benchmark")
+out_dir = Path.home() / "Documents" / "scribe-output" / "benchmark"
 out_dir.mkdir(parents=True, exist_ok=True)
 stem = audio_path.stem
 (out_dir / f"{stem}_parakeet_raw.txt").write_text(parakeet_text)

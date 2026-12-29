@@ -18,6 +18,7 @@ from pydantic import BaseModel as BaseSchema
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from backend import __version__
 from backend.audio import extract_metadata
 from backend.devonthink import save_to_devonthink
 from backend.minutes import generate_minutes
@@ -77,7 +78,7 @@ async def lifespan(app: FastAPI):
             await watch_task
 
 
-app = FastAPI(title="Scribe", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Scribe", version=__version__, lifespan=lifespan)
 
 # Scribe serves meeting transcripts on a loopback port, and any web page open in
 # a browser on this machine can send requests there. Two guards apply:
@@ -596,7 +597,7 @@ async def mcp_handler(request: dict):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "scribe", "version": "0.1.0"},
+                "serverInfo": {"name": "scribe", "version": __version__},
             },
         }
 

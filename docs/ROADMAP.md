@@ -1,7 +1,7 @@
 # Scribe Roadmap
 
-## Current State (v0.1.0)
-Personal tool: Python backend + SwiftUI app + MCP server. Developer setup only.
+## Current State (v0.1.1)
+The Python backend and MCP server ship as `scribe-minutes`. Build the SwiftUI apps from the repository.
 
 ---
 
