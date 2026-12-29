@@ -70,7 +70,7 @@ def test_local_clients_still_work(client, exports, host):
 
 
 def test_allowed_hosts_can_be_extended(client, monkeypatch):
-    server = {"Host": "studio.local:8890"}
+    server = {"Host": "studio.example:8890"}
     assert client.get("/output/latest", headers=server).status_code == 403
-    monkeypatch.setenv("SCRIBE_ALLOWED_HOSTS", "studio.local, other.example")
+    monkeypatch.setenv("SCRIBE_ALLOWED_HOSTS", "studio.example, other.example")
     assert client.get("/output/latest", headers=server).status_code == 200

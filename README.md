@@ -1,8 +1,9 @@
 # Scribe
 
-Local, privacy-preserving meeting transcription and minutes for macOS. Nothing leaves your machine.
-
-Drop an audio or video file into the app, get a transcript and structured meeting minutes back. Record directly in the app if you prefer. Everything runs on your hardware — no cloud APIs, no data exfiltration, no subscriptions.
+Transcribe recordings on a Mac and turn the transcripts into meeting minutes.
+Speech recognition runs locally. Minutes use the language model endpoint you
+configure. A remote endpoint receives the text you send it, including any
+reference material you enable.
 
 ## What It Does
 
@@ -12,22 +13,26 @@ Drop an audio or video file into the app, get a transcript and structured meetin
 
 ## Install
 
-> **Security:** version 0.1.0, including the copy on PyPI, lets websites you visit reach the local service. If you have it, stop it and install from this repository, as below.
+> **Updating from 0.1.0** — Stop the old service before installing 0.1.1 or
+> newer. Restart it from the updated environment. Version 0.1.1 restricts
+> browser access to the local service and passes DEVONthink export values
+> as arguments to a fixed script.
 
-**Requirements:** macOS 15+ on Apple Silicon, Python 3.12+, ffmpeg.
+Use macOS 15 or newer on Apple silicon with Python 3.12 or newer and ffmpeg.
+The [Python package](https://pypi.org/project/scribe-minutes/) includes the
+backend and the `scribe` command. Build the Swift apps from a Git checkout.
 
-```bash
-# Install ffmpeg if you don't have it
+```sh
 brew install ffmpeg
-
-# Install the backend
-pip install "git+https://github.com/Euda1mon1a/scribe.git"
-# or: uv pip install "git+https://github.com/Euda1mon1a/scribe.git"
-
-# Start it
+uv tool install --python 3.12 scribe-minutes@latest
+scribe --version
 scribe
-# → Backend running at http://localhost:8890
 ```
+
+For a virtual environment, run `python -m pip install --upgrade scribe-minutes`.
+Check that `scribe --version` reports at least 0.1.1. The service listens on
+`http://localhost:8890`. Starting it loads the speech model and watches the
+inbox. Checking the version does neither.
 
 ### From source
 
@@ -126,13 +131,13 @@ If the minutes prompt has a `**Reference information…**` block, it comes from 
 - `people` table → formatted as Faculty (with roles) + Residents by PGY level
 - `rotation_templates` table → `code: name` lines for every non-archived rotation
 
-The LLM uses these to correct misspellings ("Dr. Mayle" → "Dr. Mayell") and preserve exact rotation codes ("FMIT-PGY1", "HILO-PGY3", "NF-CARDIO"). Results are cached in-process for `SCRIBE_ROSTER_TTL_SECONDS`. Failures fall back to the stale cache, or to `SCRIBE_RAG_URL` if that's configured.
+The model can use this information to correct spelling and preserve exact rotation codes. Only connect a roster that the configured endpoint may process. The cache lifetime is set by `SCRIBE_ROSTER_TTL_SECONDS`.
 
-The schema expected here is the one used by [AAPM](https://github.com/Euda1mon1a/Autonomous-Assignment-Program-Manager). If you don't have that, leave the var unset — minutes still generate, just without the reference block.
+Leave this variable unset if the schema is unavailable. Scribe can generate minutes without roster context.
 
 ## Running as a Background Service
 
-To keep the backend alive across reboots, drop a LaunchAgent at `~/Library/LaunchAgents/com.<yourname>.scribe.plist`:
+For a Git checkout, replace every example path with an absolute local path and place this LaunchAgent at `~/Library/LaunchAgents/com.<yourname>.scribe.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -147,8 +152,8 @@ To keep the backend alive across reboots, drop a LaunchAgent at `~/Library/Launc
     <key>WorkingDirectory</key><string>/path/to/scribe</string>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-    <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/scribe.log</string>
-    <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/scribe.err.log</string>
+    <key>StandardOutPath</key><string>/absolute/path/to/Library/Logs/scribe.log</string>
+    <key>StandardErrorPath</key><string>/absolute/path/to/Library/Logs/scribe.err.log</string>
 </dict></plist>
 ```
 
@@ -209,7 +214,7 @@ The server implements MCP 2024-11-05 over HTTP POST. Point any MCP-compatible cl
 
 If you're using an AI assistant to get this running, here's what to tell it:
 
-> Install and start the Scribe backend: `pip install "git+https://github.com/Euda1mon1a/scribe.git" && scribe`. Then add an MCP server called "scribe" pointing at `http://127.0.0.1:8890/mcp`. If I want meeting minutes, I also need a local LLM — install Ollama, pull a model like `qwen2.5:32b`, and set `SCRIBE_LLM_URL=http://127.0.0.1:11434/v1/chat/completions` before starting scribe.
+> Install the backend with `uv tool install --python 3.12 scribe-minutes@latest`. Check `scribe --version`, start `scribe` and connect the MCP client to `http://localhost:8890/mcp`. Ask me which endpoint may receive transcripts before configuring minutes.
 
 That's the whole setup. Your AI assistant can handle the rest — it'll have access to the transcribe and minutes tools once the MCP server is configured.
 
